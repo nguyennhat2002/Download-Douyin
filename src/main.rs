@@ -884,7 +884,7 @@ impl eframe::App for DownloaderApp {
                             let expected_size = self.app_size;
                             let sender_app = self.sender.clone();
                             thread::spawn(move || {
-                                run_app_self_update(&url, expected_sha256, expected_size, sender_app)
+                                run_msi_update(&url, expected_sha256, expected_size, sender_app)
                             });
                         }
                     }
@@ -1390,6 +1390,10 @@ fn status_banner(palette: &ThemePalette, tone: StatusTone) -> Frame {
 }
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--apply-msi-update") {
+        run_msi_update_helper(&args[2..]);
+    }
     cleanup_old_exe();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2276,13 +2280,30 @@ fn check_app_update(sender: Sender<DownloadEvent>) {
         return;
     }
 
-    let asset = json
-        .get("assets")
+    let Some((url, expected_sha256, size)) = find_msi_update_asset(&json) else {
+        return;
+    };
+    let _ = sender.send(DownloadEvent::AppUpdateStatus {
+        latest: Some(tag),
+        download_url: Some(url),
+        expected_sha256: Some(expected_sha256),
+        size: Some(size),
+    });
+}
+
+fn find_msi_update_asset(json: &serde_json::Value) -> Option<(String, String, u64)> {
+    json.get("assets")
         .and_then(serde_json::Value::as_array)
         .and_then(|assets| {
             assets.iter().find_map(|asset| {
                 let name = asset.get("name")?.as_str()?;
-                if !name.eq_ignore_ascii_case("douyin-dl.exe") {
+                let lower = name.to_ascii_lowercase();
+                if !lower.ends_with(".msi")
+                    || !(lower.contains("x64")
+                        || lower.contains("amd64")
+                        || lower.contains("x86_64"))
+                    || !lower.contains("windows")
+                {
                     return None;
                 }
                 let url = asset.get("browser_download_url")?.as_str()?.to_owned();
@@ -2300,19 +2321,10 @@ fn check_app_update(sender: Sender<DownloadEvent>) {
                 }
                 Some((url, digest, size))
             })
-        });
-
-    if let Some((url, expected_sha256, size)) = asset {
-        let _ = sender.send(DownloadEvent::AppUpdateStatus {
-            latest: Some(tag),
-            download_url: Some(url),
-            expected_sha256: Some(expected_sha256),
-            size: Some(size),
-        });
-    }
+        })
 }
 
-fn run_app_self_update(
+fn run_msi_update(
     download_url: &str,
     expected_sha256: Option<String>,
     expected_size: Option<u64>,
@@ -2343,8 +2355,8 @@ fn run_app_self_update(
             return;
         }
     };
-    let new_path = exe_path.with_extension("exe.new");
-    let old_path = exe_path.with_extension("exe.old");
+    let msi_path = env::temp_dir().join("douyin-dl-update.msi");
+    let _ = std::fs::remove_file(&msi_path);
 
     let mut response = match ureq::get(download_url)
         .header("User-Agent", "douyin-dl")
@@ -2357,7 +2369,7 @@ fn run_app_self_update(
         }
     };
 
-    let mut file = match std::fs::File::create(&new_path) {
+    let mut file = match std::fs::File::create(&msi_path) {
         Ok(file) => file,
         Err(error) => {
             fail(format!("Không tạo được file tạm: {error}"));
@@ -2375,7 +2387,7 @@ fn run_app_self_update(
             Ok(read) => read,
             Err(error) => {
                 drop(file);
-                let _ = std::fs::remove_file(&new_path);
+                let _ = std::fs::remove_file(&msi_path);
                 fail(format!("Lỗi tải file cập nhật: {error}"));
                 return;
             }
@@ -2383,14 +2395,14 @@ fn run_app_self_update(
         total = total.saturating_add(read as u64);
         if total > expected_size {
             drop(file);
-            let _ = std::fs::remove_file(&new_path);
+            let _ = std::fs::remove_file(&msi_path);
             fail("File cập nhật lớn hơn kích thước công bố; đã hủy.".to_owned());
             return;
         }
         hasher.update(&buffer[..read]);
         if let Err(error) = file.write_all(&buffer[..read]) {
             drop(file);
-            let _ = std::fs::remove_file(&new_path);
+            let _ = std::fs::remove_file(&msi_path);
             fail(format!("Lỗi ghi file cập nhật: {error}"));
             return;
         }
@@ -2398,7 +2410,7 @@ fn run_app_self_update(
     drop(file);
 
     if total != expected_size {
-        let _ = std::fs::remove_file(&new_path);
+        let _ = std::fs::remove_file(&msi_path);
         fail("File cập nhật không đúng kích thước công bố; đã hủy.".to_owned());
         return;
     }
@@ -2408,25 +2420,115 @@ fn run_app_self_update(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     if actual_sha256 != expected_sha256 {
-        let _ = std::fs::remove_file(&new_path);
+        let _ = std::fs::remove_file(&msi_path);
         fail("SHA-256 của bản cập nhật không khớp; đã hủy.".to_owned());
         return;
     }
 
-    let _ = std::fs::remove_file(&old_path);
-    if let Err(error) = std::fs::rename(&exe_path, &old_path) {
-        let _ = std::fs::remove_file(&new_path);
-        fail(format!("Không thể thay thế file đang chạy: {error}"));
-        return;
-    }
-    if let Err(error) = std::fs::rename(&new_path, &exe_path) {
-        let _ = std::fs::rename(&old_path, &exe_path);
-        fail(format!("Lỗi hoàn tất cập nhật: {error}"));
+    let helper = env::temp_dir().join(format!("douyin-dl-updater-{}.exe", std::process::id()));
+    let _ = std::fs::remove_file(&helper);
+    if let Err(error) = std::fs::copy(&exe_path, &helper) {
+        let _ = std::fs::remove_file(&msi_path);
+        fail(format!("Không tạo được tiến trình cập nhật: {error}"));
         return;
     }
 
-    let _ = Command::new(&exe_path).spawn();
+    let target = msi_install_exe();
+    let spawned = hidden_command(&helper)
+        .arg("--apply-msi-update")
+        .arg(&msi_path)
+        .arg(&expected_sha256)
+        .arg(expected_size.to_string())
+        .arg(std::process::id().to_string())
+        .arg(&target)
+        .spawn();
+    if let Err(error) = spawned {
+        let _ = std::fs::remove_file(&helper);
+        let _ = std::fs::remove_file(&msi_path);
+        fail(format!("Không chạy được tiến trình cập nhật: {error}"));
+        return;
+    }
+
     std::process::exit(0);
+}
+
+fn msi_install_exe() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Douyin Downloader")
+        .join("douyin-dl.exe")
+}
+
+fn process_running(pid: u32) -> bool {
+    hidden_command("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+        .unwrap_or(false)
+}
+
+fn run_msi_update_helper(args: &[String]) -> ! {
+    if args.len() < 5 {
+        std::process::exit(2);
+    }
+    let msi = PathBuf::from(&args[0]);
+    let expected_sha256 = args[1].trim().to_ascii_lowercase();
+    let Some(expected_size) = args[2].parse::<u64>().ok().filter(|size| *size > 0) else {
+        std::process::exit(2);
+    };
+    let Some(parent_pid) = args[3].parse::<u32>().ok() else {
+        std::process::exit(2);
+    };
+    let target = PathBuf::from(&args[4]);
+
+    for _ in 0..600 {
+        if !process_running(parent_pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let verified = std::fs::read(&msi)
+        .ok()
+        .filter(|bytes| bytes.len() as u64 == expected_size)
+        .map(|bytes| {
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        })
+        .is_some_and(|actual| actual == expected_sha256);
+    if !verified {
+        std::process::exit(3);
+    }
+
+    let status = Command::new("msiexec.exe")
+        .arg("/i")
+        .arg(&msi)
+        .arg("/passive")
+        .arg("/norestart")
+        .status();
+    let success = matches!(
+        status.map(|status| status.code()),
+        Ok(Some(0)) | Ok(Some(3010)) | Ok(Some(1641))
+    );
+    if success && target.is_file() {
+        let _ = Command::new(&target).spawn();
+    }
+    let _ = std::fs::remove_file(&msi);
+    if let Ok(self_path) = env::current_exe() {
+        let _ = hidden_command("cmd")
+            .args([
+                "/c",
+                &format!(
+                    "ping -n 3 127.0.0.1 >nul & del /f /q \"{}\"",
+                    self_path.display()
+                ),
+            ])
+            .spawn();
+    }
+    std::process::exit(if success { 0 } else { 4 });
 }
 
 fn check_yt_dlp_update(sender: Sender<DownloadEvent>) {
@@ -2860,6 +2962,25 @@ mod tests {
             let secs = random_cooldown_seconds(10, 20);
             assert!((10..=20).contains(&secs));
         }
+    }
+
+    #[test]
+    fn msi_update_asset_requires_windows_x64_digest_and_size() {
+        let json = serde_json::json!({"assets": [
+            {"name": "notes.txt", "size": 1},
+            {"name": "Douyin-DL-windows-x64-0.1.3.msi", "browser_download_url": "https://example/msi", "digest": format!("sha256:{}", "a".repeat(64)), "size": 42u64},
+            {"name": "douyin-dl.exe", "browser_download_url": "https://example/exe", "digest": format!("sha256:{}", "a".repeat(64)), "size": 42u64}
+        ]});
+        let (url, sha256, size) = find_msi_update_asset(&json).unwrap();
+        assert_eq!(url, "https://example/msi");
+        assert_eq!(sha256.len(), 64);
+        assert_eq!(size, 42);
+        assert!(
+            find_msi_update_asset(&serde_json::json!({"assets": [
+                {"name": "Douyin-DL-windows-x64-0.1.3.msi"}
+            ]}))
+            .is_none()
+        );
     }
 
     #[test]

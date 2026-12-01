@@ -41,11 +41,11 @@ Các `-sice` là cảnh báo đặc thù của gói per-user; MSI vẫn cài/g�
 
 Ứng dụng kiểm tra `releases/latest` của repo khi khởi động. Khi có bản mới:
 
-1. Tải asset `douyin-dl.exe`.
+1. Tải asset **MSI** Windows x64 của bản mới.
 2. Kiểm tra đúng kích thước và **SHA-256** lấy từ GitHub release asset digest.
-3. Thay file đang chạy và khởi động lại.
+3. Thoát app, chạy `msiexec /i <msi> /passive /norestart` (per-user, không cần admin), chờ cài xong rồi mở lại app.
 
-Cơ chế này hoạt động với cả bản MSI per-user (file nằm trong `%LOCALAPPDATA%`) và bản portable. Bản phát hành phải kèm asset tên chính xác `douyin-dl.exe`; thiếu digest/kích thước thì app từ chối cập nhật.
+Cơ chế áp dụng cho bản cài bằng MSI per-user. Bản phát hành phải kèm asset `.msi` có tên chứa `windows` và `x64`/`amd64`; thiếu digest/kích thước thì app từ chối cập nhật.
 
 ## Tính năng chính
 
