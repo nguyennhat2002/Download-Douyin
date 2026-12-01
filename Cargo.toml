@@ -1,0 +1,21 @@
+[package]
+name = "douyin-dl"
+version = "0.1.0"
+edition = "2024"
+authors = ["douyin-dl"]
+repository = "https://github.com/nguyennhat2002/Download-Douyin"
+description = "A desktop Douyin video downloader"
+license = "MIT"
+
+[[bin]]
+name = "douyin-dl"
+path = "src/main.rs"
+
+[dependencies]
+arboard = "3.7"
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = "0.26"
+ureq = "3"
