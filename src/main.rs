@@ -13,9 +13,9 @@ use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -211,6 +211,11 @@ struct ThemePalette {
     text_primary: Color32,
     text_muted: Color32,
     accent: Color32,
+    accent_text: Color32,
+    accent_button: Color32,
+    success_text: Color32,
+    warning_text: Color32,
+    danger_text: Color32,
     pill_bg: Color32,
 }
 
@@ -223,6 +228,11 @@ impl ThemePalette {
             text_primary: Color32::from_rgb(24, 28, 38),
             text_muted: Color32::from_rgb(102, 110, 128),
             accent: Color32::from_rgb(232, 54, 84),
+            accent_text: Color32::from_rgb(196, 42, 74),
+            accent_button: Color32::from_rgb(196, 42, 74),
+            success_text: Color32::from_rgb(27, 122, 70),
+            warning_text: Color32::from_rgb(138, 90, 0),
+            danger_text: Color32::from_rgb(180, 35, 35),
             pill_bg: Color32::from_rgb(238, 241, 248),
         }
     }
@@ -235,6 +245,11 @@ impl ThemePalette {
             text_primary: Color32::from_rgb(236, 240, 248),
             text_muted: Color32::from_rgb(152, 160, 178),
             accent: Color32::from_rgb(240, 68, 96),
+            accent_text: Color32::from_rgb(255, 122, 146),
+            accent_button: Color32::from_rgb(217, 43, 75),
+            success_text: Color32::from_rgb(95, 208, 138),
+            warning_text: Color32::from_rgb(232, 180, 90),
+            danger_text: Color32::from_rgb(255, 122, 122),
             pill_bg: Color32::from_rgb(42, 46, 58),
         }
     }
@@ -249,9 +264,12 @@ struct DownloaderApp {
     use_dedicated_profile: bool,
     profile_root: String,
     dark_mode: bool,
+    applied_dark_mode: Option<bool>,
     rename_window_open: bool,
     rename_prefix: String,
     rename_start_index: usize,
+    rename_confirm: bool,
+    rename_error: Option<String>,
     yt_dlp_local: Option<String>,
     yt_dlp_latest: Option<String>,
     yt_dlp_update_available: bool,
@@ -271,6 +289,8 @@ struct DownloaderApp {
     current_item: usize,
     total_items: usize,
     overall_progress: f32,
+    valid_url_count: usize,
+    urls_dirty: bool,
     sender: Sender<DownloadEvent>,
     receiver: Receiver<DownloadEvent>,
 }
@@ -299,9 +319,12 @@ impl DownloaderApp {
             use_dedicated_profile: true,
             profile_root,
             dark_mode: false,
+            applied_dark_mode: None,
             rename_window_open: false,
             rename_prefix: "Douyin".to_owned(),
             rename_start_index: 1,
+            rename_confirm: false,
+            rename_error: None,
             yt_dlp_local: None,
             yt_dlp_latest: None,
             yt_dlp_update_available: false,
@@ -321,6 +344,8 @@ impl DownloaderApp {
             current_item: 0,
             total_items: 0,
             overall_progress: 0.0,
+            valid_url_count: 0,
+            urls_dirty: true,
             sender,
             receiver,
         }
@@ -340,6 +365,8 @@ impl DownloaderApp {
                 }
                 self.urls_text.push_str(trimmed);
                 let count = extract_douyin_urls(&self.urls_text).len();
+                self.valid_url_count = count;
+                self.urls_dirty = false;
                 if count > 0 {
                     self.status = format!("Đã dán từ clipboard ({count} link Douyin hợp lệ).");
                     self.status_tone = StatusTone::Info;
@@ -447,10 +474,8 @@ impl DownloaderApp {
                     self.yt_dlp_local = local;
                     self.yt_dlp_latest = latest.clone();
                     self.yt_dlp_update_available = update_available;
-                    if update_available {
-                        if let Some(ver) = latest {
-                            self.push_log(format!("Thông báo: Có phiên bản yt-dlp mới ({ver})."));
-                        }
+                    if update_available && let Some(ver) = latest {
+                        self.push_log(format!("Thông báo: Có phiên bản yt-dlp mới ({ver})."));
                     }
                 }
                 Ok(DownloadEvent::YtDlpUpdateFinished {
@@ -466,7 +491,8 @@ impl DownloaderApp {
                         self.status = "Đã cập nhật yt-dlp thành công!".to_owned();
                         self.status_tone = StatusTone::Success;
                     } else {
-                        self.status = "Cập nhật yt-dlp thất bại. Xem Log để biết chi tiết.".to_owned();
+                        self.status =
+                            "Cập nhật yt-dlp thất bại. Xem Log để biết chi tiết.".to_owned();
                         self.status_tone = StatusTone::Error;
                     }
                 }
@@ -616,8 +642,18 @@ impl eframe::App for DownloaderApp {
             ThemePalette::light()
         };
 
-        let detected_urls = extract_douyin_urls(&self.urls_text);
-        let valid_count = detected_urls.len();
+        // eframe can reset the context visuals after `new`, so apply the
+        // selected theme on the first frame and whenever it changes.
+        if self.applied_dark_mode != Some(self.dark_mode) {
+            apply_visuals(ui.ctx(), self.dark_mode);
+            self.applied_dark_mode = Some(self.dark_mode);
+        }
+
+        if self.urls_dirty {
+            self.valid_url_count = extract_douyin_urls(&self.urls_text).len();
+            self.urls_dirty = false;
+        }
+        let valid_count = self.valid_url_count;
 
         // Left Sidebar: Settings, Cookies, Output Folder, Quick Actions
         let sidebar_frame = Frame::new()
@@ -643,14 +679,15 @@ impl eframe::App for DownloaderApp {
                                 .color(palette.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let mode_icon = if self.dark_mode { "☀" } else { "🌙" };
+                            let mode_label = if self.dark_mode { "Sáng" } else { "Tối" };
                             if ui
-                                .button(mode_icon)
+                                .button(mode_label)
                                 .on_hover_text("Đổi giao diện Sáng / Tối")
                                 .clicked()
                             {
                                 self.dark_mode = !self.dark_mode;
                                 apply_visuals(ui.ctx(), self.dark_mode);
+                                self.applied_dark_mode = Some(self.dark_mode);
                             }
                         });
                     });
@@ -687,8 +724,13 @@ impl eframe::App for DownloaderApp {
                         TextEdit::singleline(&mut self.output_dir),
                     );
                     ui.horizontal(|ui| {
+                        let button_width = (ui.available_width() - 8.0) / 2.0;
                         if ui
-                            .add_enabled(!self.downloading, egui::Button::new("Chọn..."))
+                            .add_enabled(
+                                !self.downloading,
+                                egui::Button::new("Chọn...")
+                                    .min_size(egui::vec2(button_width, 28.0)),
+                            )
                             .clicked()
                         {
                             let dialog = FileDialog::new().set_title("Chọn thư mục lưu video");
@@ -702,7 +744,10 @@ impl eframe::App for DownloaderApp {
                                 self.output_dir = path.display().to_string();
                             }
                         }
-                        if ui.button("📂 Mở").clicked() {
+                        if ui
+                            .add_sized([button_width, 28.0], egui::Button::new("Mở"))
+                            .clicked()
+                        {
                             let path = PathBuf::from(self.output_dir.trim());
                             if let Err(err) = open_folder(&path) {
                                 self.status = format!("Không mở được thư mục: {err}");
@@ -732,7 +777,7 @@ impl eframe::App for DownloaderApp {
                     if ui
                         .add_enabled(
                             !self.downloading,
-                            egui::Button::new("🌐 Đăng nhập Douyin")
+                            egui::Button::new("Đăng nhập Douyin")
                                 .min_size(egui::vec2(ui.available_width(), 30.0)),
                         )
                         .clicked()
@@ -772,15 +817,14 @@ impl eframe::App for DownloaderApp {
                             TextEdit::singleline(&mut self.cookie_file)
                                 .hint_text("Đường dẫn cookies.txt"),
                         );
-                        if ui.button("Chọn file cookies...").clicked() {
-                            if let Some(path) = FileDialog::new()
+                        if ui.button("Chọn file cookies...").clicked()
+                            && let Some(path) = FileDialog::new()
                                 .set_title("Chọn file cookies (.txt)")
                                 .add_filter("Text files", &["txt"])
                                 .pick_file()
                             {
                                 self.cookie_file = path.display().to_string();
                             }
-                        }
                     }
 
                     ui.separator();
@@ -797,7 +841,9 @@ impl eframe::App for DownloaderApp {
                             if ui
                                 .add_enabled(
                                     !self.downloading && !self.yt_dlp_updating,
-                                    egui::Button::new("🔄"),
+                                    egui::Button::new(
+                                        RichText::new("Cập nhật").size(12.0),
+                                    ),
                                 )
                                 .on_hover_text("Kiểm tra / Cập nhật yt-dlp")
                                 .clicked()
@@ -815,9 +861,9 @@ impl eframe::App for DownloaderApp {
                         (&self.app_latest_version, &self.app_download_url)
                     {
                         let btn_text = if self.app_updating {
-                            "⏳ Đang cập nhật App...".to_owned()
+                            "Đang cập nhật App...".to_owned()
                         } else {
-                            format!("⬆ Cập nhật App (v{latest})")
+                            format!("Cập nhật App (v{latest})")
                         };
                         if ui
                             .add_enabled(
@@ -825,7 +871,7 @@ impl eframe::App for DownloaderApp {
                                 egui::Button::new(
                                     RichText::new(btn_text).color(Color32::WHITE).strong(),
                                 )
-                                .fill(palette.accent)
+                                .fill(palette.accent_button)
                                 .min_size(egui::vec2(ui.available_width(), 28.0)),
                             )
                             .clicked()
@@ -846,9 +892,9 @@ impl eframe::App for DownloaderApp {
                     if self.yt_dlp_update_available {
                         let latest = self.yt_dlp_latest.as_deref().unwrap_or("");
                         let btn_text = if self.yt_dlp_updating {
-                            "⏳ Đang cập nhật...".to_owned()
+                            "Đang cập nhật...".to_owned()
                         } else {
-                            format!("⬆ Cập nhật yt-dlp ({latest})")
+                            format!("Cập nhật yt-dlp ({latest})")
                         };
                         if ui
                             .add_enabled(
@@ -856,7 +902,7 @@ impl eframe::App for DownloaderApp {
                                 egui::Button::new(
                                     RichText::new(btn_text).color(Color32::WHITE).strong(),
                                 )
-                                .fill(Color32::from_rgb(215, 130, 20))
+                                .fill(Color32::from_rgb(150, 92, 12))
                                 .min_size(egui::vec2(ui.available_width(), 28.0)),
                             )
                             .clicked()
@@ -868,6 +914,21 @@ impl eframe::App for DownloaderApp {
                             thread::spawn(move || run_yt_dlp_update(sender_upd));
                         }
                     }
+                    ui.add_space((ui.available_height() - 44.0).max(0.0));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.hyperlink_to(
+                                RichText::new("GitHub").size(11.0),
+                                format!("https://github.com/{APP_GITHUB_REPO}"),
+                            );
+                        });
+                    });
                 });
             });
 
@@ -883,7 +944,7 @@ impl eframe::App for DownloaderApp {
                 // 1. Top Bar: Compact toolbar (Paste / Clear / Batch Rename) + Capsule Link Input
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!self.downloading, egui::Button::new("📋 Dán"))
+                        .add_enabled(!self.downloading, egui::Button::new("Dán"))
                         .clicked()
                     {
                         self.paste_from_clipboard();
@@ -896,24 +957,28 @@ impl eframe::App for DownloaderApp {
                         .clicked()
                     {
                         self.urls_text.clear();
+                        self.valid_url_count = 0;
+                        self.urls_dirty = false;
                         self.status = "Đã xóa danh sách link.".to_owned();
                         self.status_tone = StatusTone::Neutral;
                     }
+                    ui.separator();
                     if ui
-                        .add_enabled(
-                            !self.downloading,
-                            egui::Button::new("✏ Đổi tên hàng loạt"),
-                        )
+                        .add_enabled(!self.downloading, egui::Button::new("Đổi tên hàng loạt"))
                         .clicked()
                     {
                         self.rename_window_open = !self.rename_window_open;
+                        if self.rename_window_open {
+                            self.rename_confirm = false;
+                            self.rename_error = None;
+                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if valid_count > 0 {
                             ui.label(
                                 RichText::new(format!("{valid_count} link hợp lệ"))
                                     .size(12.0)
-                                    .color(Color32::from_rgb(28, 140, 78)),
+                                    .color(palette.success_text),
                             );
                         }
                     });
@@ -926,15 +991,18 @@ impl eframe::App for DownloaderApp {
                     .inner_margin(Margin::symmetric(14, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let btn_size = 36.0;
-                            let text_width = (ui.available_width() - btn_size - 12.0).max(120.0);
+                            let button_width = 116.0;
+                            let text_width = (ui.available_width() - button_width - 12.0).max(120.0);
                             let response = ui.add_sized(
                                 [text_width, 32.0],
                                 TextEdit::multiline(&mut self.urls_text)
                                     .desired_rows(1)
                                     .frame(Frame::NONE)
-                                    .hint_text("Dán link video Douyin hoặc đoạn chia sẻ vào đây..."),
+                                    .hint_text("Dán link Douyin hoặc văn bản chia sẻ..."),
                             );
+                            if response.changed() {
+                                self.urls_dirty = true;
+                            }
                             if response.has_focus()
                                 && !self.downloading
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
@@ -942,32 +1010,22 @@ impl eframe::App for DownloaderApp {
                                 self.start_download();
                             }
 
-                            let (btn_icon, btn_fill, hover_text) = if self.downloading {
-                                (
-                                    "⏹",
-                                    Color32::from_rgb(175, 52, 52),
-                                    "Hủy tải",
-                                )
+                            let (btn_label, btn_fill) = if self.downloading {
+                                ("Hủy", Color32::from_rgb(175, 52, 52))
+                            } else if valid_count > 1 {
+                                ("Tải tất cả", palette.accent_button)
                             } else {
-                                (
-                                    "⬇",
-                                    palette.accent,
-                                    if valid_count > 1 {
-                                        "Tải tất cả video"
-                                    } else {
-                                        "Tải video"
-                                    },
-                                )
+                                ("Tải video", palette.accent_button)
                             };
 
-                            let circle_btn = egui::Button::new(
-                                RichText::new(btn_icon).size(16.0).strong().color(Color32::WHITE),
+                            let action_btn = egui::Button::new(
+                                RichText::new(btn_label).size(14.0).strong().color(Color32::WHITE),
                             )
                             .fill(btn_fill)
                             .corner_radius(CornerRadius::same(18))
-                            .min_size(egui::vec2(btn_size, btn_size));
+                            .min_size(egui::vec2(button_width, 36.0));
 
-                            if ui.add(circle_btn).on_hover_text(hover_text).clicked() {
+                            if ui.add(action_btn).clicked() {
                                 if self.downloading {
                                     self.cancel_download();
                                 } else {
@@ -992,14 +1050,14 @@ impl eframe::App for DownloaderApp {
 
                 egui::Panel::bottom("log_panel")
                     .resizable(true)
-                    .default_size(130.0)
-                    .min_size(80.0)
-                    .max_size(280.0)
+                    .default_size(160.0)
+                    .min_size(120.0)
+                    .max_size(300.0)
                     .frame(log_frame)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Log")
+                                RichText::new("Nhật ký")
                                     .size(13.5)
                                     .strong()
                                     .color(palette.text_primary),
@@ -1008,7 +1066,7 @@ impl eframe::App for DownloaderApp {
                                 if ui
                                     .add_enabled(
                                         !self.downloading && !self.logs.is_empty(),
-                                        egui::Button::new("Xóa log"),
+                                        egui::Button::new("Xóa"),
                                     )
                                     .clicked()
                                 {
@@ -1020,7 +1078,7 @@ impl eframe::App for DownloaderApp {
                         if self.logs.is_empty() {
                             ui.label(
                                 RichText::new("Nhật ký yt-dlp / CDP sẽ hiện ở đây.")
-                                    .small()
+                                    .size(12.0)
                                     .color(palette.text_muted),
                             );
                         } else {
@@ -1032,7 +1090,7 @@ impl eframe::App for DownloaderApp {
                                     for line in &self.logs {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(line).monospace().size(11.5),
+                                                RichText::new(line).monospace().size(12.0),
                                             )
                                             .wrap(),
                                         );
@@ -1054,23 +1112,16 @@ impl eframe::App for DownloaderApp {
                                 .color(palette.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if valid_count > 0 {
-                                ui.label(
-                                    RichText::new(format!("{valid_count} link hợp lệ"))
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(28, 140, 78)),
-                                );
-                            }
-                            if self.status_tone == StatusTone::Success && !self.downloading {
-                                if ui.button("📂 Mở thư mục").clicked() {
+                            if self.status_tone == StatusTone::Success && !self.downloading
+                                && ui.button("Mở thư mục").clicked() {
                                     let path = PathBuf::from(self.output_dir.trim());
                                     let _ = open_folder(&path);
                                 }
-                            }
                         });
                     });
 
                     status_banner(&palette, self.status_tone).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.label(RichText::new(&self.status).size(13.0));
                         if self.downloading || self.overall_progress > 0.0 {
                             ui.add_space(4.0);
@@ -1087,7 +1138,7 @@ impl eframe::App for DownloaderApp {
                     if self.queue.is_empty() {
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                RichText::new("Chưa có video nào trong hàng đợi.\nDán link vào ô phía trên rồi bấm nút tròn để bắt đầu.")
+                                RichText::new("Chưa có video nào trong hàng đợi.\nDán link vào ô phía trên rồi bấm nút Tải video để bắt đầu.")
                                     .color(palette.text_muted),
                             );
                         });
@@ -1098,13 +1149,11 @@ impl eframe::App for DownloaderApp {
                                 for (idx, item) in self.queue.iter().enumerate() {
                                     let (badge, badge_color) = match item.state {
                                         ItemState::Pending => ("Đang chờ", palette.text_muted),
-                                        ItemState::Downloading => ("Đang tải", palette.accent),
-                                        ItemState::Done => {
-                                            ("Hoàn tất", Color32::from_rgb(28, 150, 82))
-                                        }
-                                        ItemState::Failed => ("Lỗi", Color32::from_rgb(200, 56, 56)),
+                                        ItemState::Downloading => ("Đang tải", palette.accent_text),
+                                        ItemState::Done => ("Hoàn tất", palette.success_text),
+                                        ItemState::Failed => ("Lỗi", palette.danger_text),
                                         ItemState::Cancelled => {
-                                            ("Đã hủy", Color32::from_rgb(185, 125, 30))
+                                            ("Đã hủy", palette.warning_text)
                                         }
                                     };
 
@@ -1161,14 +1210,22 @@ impl eframe::App for DownloaderApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(380.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .default_width(420.0)
                 .show(ui.ctx(), |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
                     ui.label("Đổi tên toàn bộ file video/nhạc trong thư mục lưu hiện tại:");
+                    ui.label(
+                        RichText::new(
+                            "Thao tác này áp dụng cho mọi file media trong thư mục, không chỉ file vừa tải.",
+                        )
+                        .size(12.0)
+                        .color(palette.danger_text),
+                    );
                     ui.horizontal(|ui| {
                         ui.label("Tiền tố tên:");
                         ui.add_sized(
-                            [220.0, 28.0],
+                            [240.0, 28.0],
                             TextEdit::singleline(&mut self.rename_prefix)
                                 .hint_text("Ví dụ: Douyin"),
                         );
@@ -1177,23 +1234,46 @@ impl eframe::App for DownloaderApp {
                         ui.label("Bắt đầu từ số:");
                         ui.add(egui::DragValue::new(&mut self.rename_start_index).range(1..=9999));
                     });
-                    let preview_prefix = cdp::sanitize_filename(&self.rename_prefix);
-                    ui.label(
-                        RichText::new(format!(
-                            "Ví dụ: {preview_prefix}_{:02}.mp4, {preview_prefix}_{:02}.mp4...",
-                            self.rename_start_index,
-                            self.rename_start_index + 1
-                        ))
-                        .small()
-                        .color(palette.text_muted),
+
+                    let clean_prefix = cdp::sanitize_filename(&self.rename_prefix);
+                    let prefix_ok = !clean_prefix.is_empty();
+                    if prefix_ok {
+                        ui.label(
+                            RichText::new(format!(
+                                "Ví dụ: {clean_prefix}_{:02}.<phần mở rộng gốc>",
+                                self.rename_start_index
+                            ))
+                            .size(12.0)
+                            .color(palette.text_muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Tiền tố không được để trống.")
+                                .size(12.0)
+                                .color(palette.danger_text),
+                        );
+                    }
+
+                    ui.checkbox(
+                        &mut self.rename_confirm,
+                        "Tôi hiểu: đổi tên toàn bộ file media trong thư mục.",
                     );
+
+                    if let Some(err) = &self.rename_error {
+                        ui.label(RichText::new(err).size(12.0).color(palette.danger_text));
+                    }
+
                     ui.horizontal(|ui| {
+                        let can_apply = prefix_ok && self.rename_confirm;
                         if ui
-                            .add(
+                            .add_enabled(
+                                can_apply,
                                 egui::Button::new(
-                                    RichText::new("Áp dụng đổi tên").color(Color32::WHITE).strong(),
+                                    RichText::new("Áp dụng đổi tên")
+                                        .color(Color32::WHITE)
+                                        .strong(),
                                 )
-                                .fill(palette.accent),
+                                .fill(palette.accent_button),
                             )
                             .clicked()
                         {
@@ -1204,13 +1284,17 @@ impl eframe::App for DownloaderApp {
                                 self.rename_start_index,
                             ) {
                                 Ok(count) => {
-                                    self.status = format!("Đã đổi tên xong {count} file trong thư mục lưu.");
+                                    self.status =
+                                        format!("Đã đổi tên xong {count} file trong thư mục lưu.");
                                     self.status_tone = StatusTone::Success;
                                     self.rename_window_open = false;
+                                    self.rename_confirm = false;
+                                    self.rename_error = None;
                                 }
                                 Err(err) => {
-                                    self.status = err;
+                                    self.status = err.clone();
                                     self.status_tone = StatusTone::Error;
+                                    self.rename_error = Some(err);
                                 }
                             }
                         }
@@ -1225,15 +1309,48 @@ impl eframe::App for DownloaderApp {
 }
 
 fn apply_visuals(ctx: &egui::Context, dark: bool) {
+    let palette = if dark {
+        ThemePalette::dark()
+    } else {
+        ThemePalette::light()
+    };
     let mut visuals = if dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
+
+    visuals.panel_fill = palette.bg;
+    visuals.window_fill = palette.card_bg;
+    visuals.extreme_bg_color = palette.card_bg;
+    visuals.faint_bg_color = palette.pill_bg;
+    visuals.hyperlink_color = palette.accent_text;
+    visuals.selection.bg_fill = palette.accent.gamma_multiply(0.25);
+
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.card_border);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = CornerRadius::same(8);
+        widget.bg_stroke = Stroke::new(1.0, palette.card_border);
+    }
+
+    visuals.widgets.inactive.bg_fill = palette.card_bg;
+    visuals.widgets.inactive.weak_bg_fill = palette.pill_bg;
+
+    visuals.widgets.hovered.bg_fill = palette.pill_bg;
+    visuals.widgets.hovered.weak_bg_fill = palette.pill_bg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
+
+    visuals.widgets.active.bg_fill = palette.pill_bg;
+    visuals.widgets.active.weak_bg_fill = palette.pill_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
+
     ctx.set_visuals(visuals);
 }
 
@@ -1343,7 +1460,12 @@ fn build_yt_dlp_args(
     cookie_file: &str,
     use_dedicated_profile: bool,
     profile_root: &Path,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
+    let url = url.trim();
+    if !is_douyin_url(url) {
+        return Err("Link không phải Douyin hợp lệ.".to_owned());
+    }
+
     let mut args = vec![
         "--newline".to_owned(),
         "--no-playlist".to_owned(),
@@ -1367,8 +1489,10 @@ fn build_yt_dlp_args(
         args.push(cookie_file.to_owned());
     }
 
+    // End option parsing so the URL can never be interpreted as a flag.
+    args.push("--".to_owned());
     args.push(url.to_owned());
-    args
+    Ok(args)
 }
 
 fn dedicated_profile_dir(profile_root: &Path, source: CookieSource) -> Option<PathBuf> {
@@ -1423,7 +1547,10 @@ fn find_installed_browser(source: CookieSource) -> Option<PathBuf> {
             ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
         ]),
         CookieSource::Edge => browser_candidates(&[
-            ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+            (
+                "ProgramFiles(x86)",
+                r"Microsoft\Edge\Application\msedge.exe",
+            ),
             ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
         ]),
         CookieSource::Firefox => browser_candidates(&[
@@ -1431,8 +1558,14 @@ fn find_installed_browser(source: CookieSource) -> Option<PathBuf> {
             ("ProgramFiles(x86)", r"Mozilla Firefox\firefox.exe"),
         ]),
         CookieSource::Brave => browser_candidates(&[
-            ("ProgramFiles", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-            ("LOCALAPPDATA", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            (
+                "ProgramFiles",
+                r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            ),
+            (
+                "LOCALAPPDATA",
+                r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            ),
         ]),
         CookieSource::Opera => browser_candidates(&[
             ("LOCALAPPDATA", r"Programs\Opera\opera.exe"),
@@ -1548,7 +1681,7 @@ fn download_batch(
         return;
     }
 
-    let version = match hidden_command(&resolve_yt_dlp_program())
+    let version = match hidden_command(resolve_yt_dlp_program())
         .arg("--version")
         .output()
     {
@@ -1596,38 +1729,39 @@ fn download_batch(
     let mut cdp_guard: Option<cdp::CdpBrowserGuard> = None;
     let mut cdp_cookie_file: Option<cdp::TempCookieFile> = None;
 
-    if config.use_dedicated_profile && config.cookie_source.is_chromium() {
-        if let (Some(exe), Some(profile_dir)) = (
+    if config.use_dedicated_profile
+        && config.cookie_source.is_chromium()
+        && let (Some(exe), Some(profile_dir)) = (
             find_browser_executable(config.cookie_source),
             dedicated_profile_dir(&config.profile_root, config.cookie_source),
-        ) {
-            match cdp::ensure_cdp_browser(&exe, &profile_dir) {
-                Ok(guard) => {
-                    cdp_guard = Some(guard);
-                    match cdp::export_douyin_cookies_via_cdp() {
-                        Ok(Some(temp_cookies)) => {
-                            let _ = sender.send(DownloadEvent::Log(
-                                "Đã xuất cookies Douyin từ profile qua CDP.".to_owned(),
-                            ));
-                            cdp_cookie_file = Some(temp_cookies);
-                        }
-                        Ok(None) => {
-                            let _ = sender.send(DownloadEvent::Log(
+        )
+    {
+        match cdp::ensure_cdp_browser(&exe, &profile_dir) {
+            Ok(guard) => {
+                cdp_guard = Some(guard);
+                match cdp::export_douyin_cookies_via_cdp() {
+                    Ok(Some(temp_cookies)) => {
+                        let _ = sender.send(DownloadEvent::Log(
+                            "Đã xuất cookies Douyin từ profile qua CDP.".to_owned(),
+                        ));
+                        cdp_cookie_file = Some(temp_cookies);
+                    }
+                    Ok(None) => {
+                        let _ = sender.send(DownloadEvent::Log(
                                 "Chưa thấy cookies Douyin trong profile; vẫn thử tải và sẵn sàng fallback qua CDP.".to_owned(),
                             ));
-                        }
-                        Err(err) => {
-                            let _ = sender.send(DownloadEvent::Log(format!(
-                                "Không xuất được cookies CDP: {err}"
-                            )));
-                        }
+                    }
+                    Err(err) => {
+                        let _ = sender.send(DownloadEvent::Log(format!(
+                            "Không xuất được cookies CDP: {err}"
+                        )));
                     }
                 }
-                Err(err) => {
-                    let _ = sender.send(DownloadEvent::Log(format!(
-                        "Không khởi động được CDP ({err}); dùng chế độ yt-dlp thông thường."
-                    )));
-                }
+            }
+            Err(err) => {
+                let _ = sender.send(DownloadEvent::Log(format!(
+                    "Không khởi động được CDP ({err}); dùng chế độ yt-dlp thông thường."
+                )));
             }
         }
     }
@@ -1737,7 +1871,7 @@ fn download_single_url(
             )
         };
 
-    let args = build_yt_dlp_args(
+    let args = match build_yt_dlp_args(
         url,
         &config.output_dir,
         config.quality,
@@ -1745,9 +1879,20 @@ fn download_single_url(
         &effective_cookie_file,
         effective_dedicated,
         &config.profile_root,
-    );
+    ) {
+        Ok(args) => args,
+        Err(error) => {
+            let _ = sender.send(DownloadEvent::Log(format!("#{index} {error}")));
+            let _ = sender.send(DownloadEvent::FinishedOne {
+                index,
+                total,
+                success: false,
+            });
+            return false;
+        }
+    };
 
-    let mut command = hidden_command(&resolve_yt_dlp_program());
+    let mut command = hidden_command(resolve_yt_dlp_program());
     command
         .args(&args)
         .stdout(Stdio::piped())
@@ -1792,15 +1937,15 @@ fn download_single_url(
     };
 
     let mut collected_lines = Vec::new();
-    if let Some(reader) = stdout_reader {
-        if let Ok(lines) = reader.join() {
-            collected_lines.extend(lines);
-        }
+    if let Some(reader) = stdout_reader
+        && let Ok(lines) = reader.join()
+    {
+        collected_lines.extend(lines);
     }
-    if let Some(reader) = stderr_reader {
-        if let Ok(lines) = reader.join() {
-            collected_lines.extend(lines);
-        }
+    if let Some(reader) = stderr_reader
+        && let Ok(lines) = reader.join()
+    {
+        collected_lines.extend(lines);
     }
 
     let Some(result) = result else {
@@ -2009,10 +2154,9 @@ fn extract_filename_from_log(line: &str) -> Option<String> {
         rest.trim()
     } else if let Some(rest) = line.strip_prefix("[Merger] Merging formats into \"") {
         rest.trim_end_matches('"').trim()
-    } else if let Some(rest) = line.strip_prefix("[download] ") {
-        rest.strip_suffix(" has already been downloaded")?.trim()
     } else {
-        return None;
+        let rest = line.strip_prefix("[download] ")?;
+        rest.strip_suffix(" has already been downloaded")?.trim()
     };
 
     Path::new(raw_path)
@@ -2049,11 +2193,7 @@ fn extract_percent(line: &str) -> Option<f32> {
     (0.0..=100.0).contains(&value).then_some(value)
 }
 
-fn batch_rename_media_files(
-    dir: &Path,
-    prefix: &str,
-    start_index: usize,
-) -> Result<usize, String> {
+fn batch_rename_media_files(dir: &Path, prefix: &str, start_index: usize) -> Result<usize, String> {
     if !dir.is_dir() {
         return Err("Thư mục lưu chưa tồn tại.".to_owned());
     }
@@ -2084,10 +2224,7 @@ fn batch_rename_media_files(
     let mut renamed = 0usize;
     let mut seq = start_index;
     for path in files {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4");
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
         let mut target = dir.join(format!("{clean_prefix}_{seq:02}.{ext}"));
         while target.exists() && target != path {
             seq += 1;
@@ -2293,7 +2430,7 @@ fn run_app_self_update(
 }
 
 fn check_yt_dlp_update(sender: Sender<DownloadEvent>) {
-    let local = hidden_command(&resolve_yt_dlp_program())
+    let local = hidden_command(resolve_yt_dlp_program())
         .arg("--version")
         .output()
         .ok()
@@ -2345,7 +2482,11 @@ fn is_newer_version(local: &str, latest: &str) -> bool {
 }
 
 fn local_yt_dlp_path() -> PathBuf {
-    let file_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    let file_name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
     env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(file_name)))
@@ -2378,8 +2519,7 @@ fn download_standalone_yt_dlp(dest: &Path) -> Result<(), String> {
     let mut file = std::fs::File::create(&tmp_path)
         .map_err(|e| format!("Không tạo được file tạm yt-dlp: {e}"))?;
     let mut reader = resp.body_mut().as_reader();
-    std::io::copy(&mut reader, &mut file)
-        .map_err(|e| format!("Lỗi ghi file yt-dlp: {e}"))?;
+    std::io::copy(&mut reader, &mut file).map_err(|e| format!("Lỗi ghi file yt-dlp: {e}"))?;
     use std::io::Write;
     file.flush()
         .map_err(|e| format!("Lỗi lưu file yt-dlp: {e}"))?;
@@ -2469,7 +2609,7 @@ fn run_yt_dlp_update(sender: Sender<DownloadEvent>) {
         }
     }
 
-    let new_version = hidden_command(&resolve_yt_dlp_program())
+    let new_version = hidden_command(resolve_yt_dlp_program())
         .arg("--version")
         .output()
         .ok()
@@ -2574,7 +2714,8 @@ mod tests {
             "",
             false,
             Path::new("D:\\Tool\\douyin-profile"),
-        );
+        )
+        .expect("valid douyin url");
 
         assert!(args.contains(&"-x".to_owned()));
         assert!(args.contains(&"--audio-format".to_owned()));
@@ -2585,6 +2726,70 @@ mod tests {
             args.last().map(String::as_str),
             Some("https://v.douyin.com/abc/")
         );
+        assert_eq!(
+            args.get(args.len() - 2).map(String::as_str),
+            Some("--"),
+            "URL phải nằm sau dấu kết thúc option"
+        );
+    }
+
+    #[test]
+    fn trims_url_before_passing_to_yt_dlp() {
+        let args = build_yt_dlp_args(
+            "  https://v.douyin.com/abc/  ",
+            Path::new("D:\\Videos"),
+            QualityPreset::BestMp4,
+            CookieSource::None,
+            "",
+            false,
+            Path::new("D:\\Tool\\douyin-profile"),
+        )
+        .expect("valid douyin url");
+
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://v.douyin.com/abc/")
+        );
+    }
+
+    #[test]
+    fn rejects_non_douyin_url_before_building_args() {
+        let error = build_yt_dlp_args(
+            "--exec=calc",
+            Path::new("D:\\Videos"),
+            QualityPreset::BestMp4,
+            CookieSource::None,
+            "",
+            false,
+            Path::new("D:\\Tool\\douyin-profile"),
+        )
+        .expect_err("input bắt đầu bằng dấu gạch phải bị từ chối");
+
+        assert!(error.contains("Douyin"));
+    }
+
+    #[test]
+    fn validates_douyin_hosts_and_rejects_lookalikes() {
+        for valid in [
+            "https://v.douyin.com/abc/",
+            "https://www.douyin.com/video/7123456789012345678",
+            "http://douyin.com/video/1",
+            "https://douyin.com:443/video/1",
+            "https://www.iesdouyin.com/share/video/12345/",
+        ] {
+            assert!(is_douyin_url(valid), "phải chấp nhận: {valid}");
+        }
+
+        for invalid in [
+            "",
+            "--exec=calc",
+            "https://douyin.com.evil.com/video/1",
+            "https://evil.com/?next=https://douyin.com",
+            "ftp://douyin.com/video/1",
+            "https://notdouyin.com/video/1",
+        ] {
+            assert!(!is_douyin_url(invalid), "phải từ chối: {invalid}");
+        }
     }
 
     #[test]

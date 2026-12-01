@@ -62,3 +62,15 @@ cargo run -- "https://www.douyin.com/video/VIDEO_ID"
 ```
 
 Công cụ gọi `yt-dlp` làm bộ trích xuất và tải video. Khả năng tải phụ thuộc vào extractor và quyền truy cập của link. Chỉ tải nội dung bạn có quyền sử dụng.
+
+## Đóng góp
+
+Trước khi mở pull request, đọc [quy trình review](docs/code-review/README.md). Mọi thay đổi vào `main` cần CI xanh, ít nhất một approval từ người không phải tác giả, và không còn comment `blocker:` hoặc `major:` đang mở.
+
+Chạy các kiểm tra cục bộ:
+
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```

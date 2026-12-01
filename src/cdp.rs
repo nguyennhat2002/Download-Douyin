@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-use tungstenite::{connect, Message, WebSocket};
+use tungstenite::{Message, WebSocket, connect};
 
 pub const CDP_PORT: u16 = 9333;
 
@@ -238,8 +238,8 @@ impl CdpClient {
             let Message::Text(text) = msg else {
                 continue;
             };
-            let val: Value = serde_json::from_str(&text)
-                .map_err(|e| format!("Lỗi parse JSON CDP: {e}"))?;
+            let val: Value =
+                serde_json::from_str(&text).map_err(|e| format!("Lỗi parse JSON CDP: {e}"))?;
             if val.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
@@ -308,8 +308,8 @@ fn fetch_browser_ws_url() -> Result<String, String> {
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("Không đọc được /json/version: {e}"))?;
-    let json: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("Lỗi parse JSON /json/version: {e}"))?;
+    let json: Value =
+        serde_json::from_str(&text).map_err(|e| format!("Lỗi parse JSON /json/version: {e}"))?;
     json.get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
         .map(str::to_owned)
@@ -343,8 +343,7 @@ pub fn export_douyin_cookies_via_cdp() -> Result<Option<TempCookieFile>, String>
     }
 
     let file_path = env_temp_cookie_path();
-    fs::write(&file_path, content)
-        .map_err(|e| format!("Không ghi được file cookies tạm: {e}"))?;
+    fs::write(&file_path, content).map_err(|e| format!("Không ghi được file cookies tạm: {e}"))?;
 
     Ok(Some(TempCookieFile { path: file_path }))
 }
@@ -377,12 +376,11 @@ pub fn extract_douyin_page_via_cdp(
                     "returnByValue": true
                 }),
             )?;
-            if let Some(val) = eval.pointer("/result/value") {
-                if let Ok(data) = serde_json::from_value::<ExtractedPageData>(val.clone()) {
-                    if !data.media_url.is_empty() {
-                        return Ok(data);
-                    }
-                }
+            if let Some(val) = eval.pointer("/result/value")
+                && let Ok(data) = serde_json::from_value::<ExtractedPageData>(val.clone())
+                && !data.media_url.is_empty()
+            {
+                return Ok(data);
             }
             thread::sleep(Duration::from_millis(500));
         }
@@ -405,8 +403,7 @@ where
     F: FnMut(f32),
 {
     const MAX_ATTEMPTS: usize = 4;
-    let mut file =
-        File::create(dest_path).map_err(|e| format!("Không tạo được file tạm: {e}"))?;
+    let mut file = File::create(dest_path).map_err(|e| format!("Không tạo được file tạm: {e}"))?;
     let mut received: u64 = 0;
     let mut expected_total: Option<u64> = None;
 
@@ -451,19 +448,18 @@ where
         // If server ignored Range and returned 200 OK, restart from byte 0.
         if received > 0 && status == 200 {
             received = 0;
-            file = File::create(dest_path)
-                .map_err(|e| format!("Không tạo lại được file tạm: {e}"))?;
+            file =
+                File::create(dest_path).map_err(|e| format!("Không tạo lại được file tạm: {e}"))?;
         }
 
-        if expected_total.is_none() {
-            if let Some(len) = resp
+        if expected_total.is_none()
+            && let Some(len) = resp
                 .headers()
                 .get("content-length")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
-            {
-                expected_total = Some(received + len);
-            }
+        {
+            expected_total = Some(received + len);
         }
 
         let mut reader = resp.body_mut().as_reader();
@@ -518,8 +514,7 @@ where
     if received == 0 {
         return Err("File tải về bị rỗng (0 bytes).".to_owned());
     }
-    file.flush()
-        .map_err(|e| format!("Lỗi lưu file tạm: {e}"))?;
+    file.flush().map_err(|e| format!("Lỗi lưu file tạm: {e}"))?;
     validate_media_file_header(dest_path)?;
     Ok(())
 }
@@ -533,9 +528,13 @@ pub fn validate_media_file_header(path: &Path) -> Result<(), String> {
     if n == 0 {
         return Err("File tải về bị rỗng.".to_owned());
     }
-    let text = String::from_utf8_lossy(&head[..n]).trim_start().to_ascii_lowercase();
+    let text = String::from_utf8_lossy(&head[..n])
+        .trim_start()
+        .to_ascii_lowercase();
     if text.starts_with("<!doctype") || text.starts_with("<html") || text.starts_with('{') {
-        return Err("Nội dung tải về là HTML/JSON (có thể bị Douyin chặn hoặc hết hạn link).".to_owned());
+        return Err(
+            "Nội dung tải về là HTML/JSON (có thể bị Douyin chặn hoặc hết hạn link).".to_owned(),
+        );
     }
     Ok(())
 }
@@ -617,10 +616,16 @@ pub fn is_douyin_403_or_cookie_error(lines: &[String]) -> bool {
     })
 }
 
-pub fn check_io_result(res: io::Result<std::process::ExitStatus>, label: &str) -> Result<(), String> {
+pub fn check_io_result(
+    res: io::Result<std::process::ExitStatus>,
+    label: &str,
+) -> Result<(), String> {
     match res {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("{label} thất bại (mã {}).", status.code().unwrap_or(1))),
+        Ok(status) => Err(format!(
+            "{label} thất bại (mã {}).",
+            status.code().unwrap_or(1)
+        )),
         Err(err) => Err(format!("Không chạy được {label}: {err}")),
     }
 }

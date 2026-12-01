@@ -1,0 +1,17 @@
+# CODEOWNERS
+#
+# Replace the handle below with the team account or a GitHub team
+# (for example @your-org/backend) once more than one person reviews.
+# Until then, Tier 1 changes need an external reviewer or the solo path
+# described in docs/code-review/CODE_REVIEW_STANDARDS.md, section 12.
+
+# Default owner for everything.
+* @nguyennhat2002
+
+# Tier 1 - security-sensitive paths.
+/src/cdp.rs        @nguyennhat2002
+/src/main.rs       @nguyennhat2002
+/.github/          @nguyennhat2002
+/wix/              @nguyennhat2002
+/Cargo.toml        @nguyennhat2002
+/Cargo.lock        @nguyennhat2002
