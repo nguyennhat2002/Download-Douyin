@@ -21,6 +21,32 @@ cargo build --release
 .\target\release\douyin-dl.exe
 ```
 
+## Cài đặt bằng MSI
+
+Tải `Douyin-DL-windows-x64-<version>.msi` từ GitHub Releases và chạy. Gói là **per-user**:
+
+- Cài vào `%LOCALAPPDATA%\Douyin Downloader`, không cần quyền quản trị.
+- Tạo shortcut **Douyin Downloader** trong Start Menu.
+- Gỡ cài đặt qua Settings → Apps (uninstall sẽ xóa thư mục ứng dụng và shortcut).
+
+Build lại MSI (cần WiX Toolset 3.14):
+
+```powershell
+cargo wix -b "C:\path\to\wix314" -L -sice:ICE38 -L -sice:ICE43 -L -sice:ICE64
+```
+
+Các `-sice` là cảnh báo đặc thù của gói per-user; MSI vẫn cài/gỡ đúng.
+
+## Cập nhật phiên bản mới
+
+Ứng dụng kiểm tra `releases/latest` của repo khi khởi động. Khi có bản mới:
+
+1. Tải asset `douyin-dl.exe`.
+2. Kiểm tra đúng kích thước và **SHA-256** lấy từ GitHub release asset digest.
+3. Thay file đang chạy và khởi động lại.
+
+Cơ chế này hoạt động với cả bản MSI per-user (file nằm trong `%LOCALAPPDATA%`) và bản portable. Bản phát hành phải kèm asset tên chính xác `douyin-dl.exe`; thiếu digest/kích thước thì app từ chối cập nhật.
+
 ## Tính năng chính
 
 - Dán một hoặc nhiều link Douyin, hoặc dán trực tiếp **đoạn văn bản chia sẻ** từ app Douyin (tự động trích xuất và lọc trùng link).

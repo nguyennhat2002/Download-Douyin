@@ -10,7 +10,7 @@ use eframe::egui::{
 use rfd::FileDialog;
 use std::collections::{HashSet, VecDeque};
 use std::env;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 const MAX_LOG_LINES: usize = 400;
 const APP_GITHUB_REPO: &str = "nguyennhat2002/Download-Douyin";
@@ -171,6 +173,8 @@ enum DownloadEvent {
     AppUpdateStatus {
         latest: Option<String>,
         download_url: Option<String>,
+        expected_sha256: Option<String>,
+        size: Option<u64>,
     },
     AppUpdateFinished {
         success: bool,
@@ -254,6 +258,8 @@ struct DownloaderApp {
     yt_dlp_updating: bool,
     app_latest_version: Option<String>,
     app_download_url: Option<String>,
+    app_sha256: Option<String>,
+    app_size: Option<u64>,
     app_updating: bool,
     status: String,
     status_tone: StatusTone,
@@ -302,6 +308,8 @@ impl DownloaderApp {
             yt_dlp_updating: false,
             app_latest_version: None,
             app_download_url: None,
+            app_sha256: None,
+            app_size: None,
             app_updating: false,
             status: "Dán link hoặc văn bản chia sẻ Douyin rồi bấm Tải video.".to_owned(),
             status_tone: StatusTone::Neutral,
@@ -465,9 +473,13 @@ impl DownloaderApp {
                 Ok(DownloadEvent::AppUpdateStatus {
                     latest,
                     download_url,
+                    expected_sha256,
+                    size,
                 }) => {
                     self.app_latest_version = latest.clone();
                     self.app_download_url = download_url;
+                    self.app_sha256 = expected_sha256;
+                    self.app_size = size;
                     if let Some(ver) = latest {
                         self.push_log(format!("Thông báo: Có phiên bản App mới (v{ver})."));
                     }
@@ -822,8 +834,12 @@ impl eframe::App for DownloaderApp {
                             self.status = format!("Đang tải bản cập nhật App v{latest}...");
                             self.status_tone = StatusTone::Info;
                             let url = dl_url.clone();
+                            let expected_sha256 = self.app_sha256.clone();
+                            let expected_size = self.app_size;
                             let sender_app = self.sender.clone();
-                            thread::spawn(move || run_app_self_update(&url, sender_app));
+                            thread::spawn(move || {
+                                run_app_self_update(&url, expected_sha256, expected_size, sender_app)
+                            });
                         }
                     }
 
@@ -2123,90 +2139,152 @@ fn check_app_update(sender: Sender<DownloadEvent>) {
         return;
     }
 
-    let download_url = json
+    let asset = json
         .get("assets")
         .and_then(serde_json::Value::as_array)
         .and_then(|assets| {
             assets.iter().find_map(|asset| {
                 let name = asset.get("name")?.as_str()?;
-                if name.eq_ignore_ascii_case("douyin-dl.exe") {
-                    asset.get("browser_download_url")?.as_str().map(str::to_owned)
-                } else {
-                    None
+                if !name.eq_ignore_ascii_case("douyin-dl.exe") {
+                    return None;
                 }
+                let url = asset.get("browser_download_url")?.as_str()?.to_owned();
+                let digest = asset
+                    .get("digest")?
+                    .as_str()?
+                    .strip_prefix("sha256:")?
+                    .to_ascii_lowercase();
+                if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let size = asset.get("size")?.as_u64()?;
+                if size == 0 {
+                    return None;
+                }
+                Some((url, digest, size))
             })
         });
 
-    if download_url.is_some() {
+    if let Some((url, expected_sha256, size)) = asset {
         let _ = sender.send(DownloadEvent::AppUpdateStatus {
             latest: Some(tag),
-            download_url,
+            download_url: Some(url),
+            expected_sha256: Some(expected_sha256),
+            size: Some(size),
         });
     }
 }
 
-fn run_app_self_update(download_url: &str, sender: Sender<DownloadEvent>) {
+fn run_app_self_update(
+    download_url: &str,
+    expected_sha256: Option<String>,
+    expected_size: Option<u64>,
+    sender: Sender<DownloadEvent>,
+) {
+    let fail = |message: String| {
+        let _ = sender.send(DownloadEvent::AppUpdateFinished {
+            success: false,
+            message,
+        });
+    };
+    let Some(expected_sha256) = expected_sha256
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()))
+    else {
+        fail("Bản cập nhật thiếu SHA-256; đã hủy để an toàn.".to_owned());
+        return;
+    };
+    let Some(expected_size) = expected_size.filter(|size| *size > 0) else {
+        fail("Bản cập nhật thiếu kích thước; đã hủy để an toàn.".to_owned());
+        return;
+    };
+
     let exe_path = match env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = sender.send(DownloadEvent::AppUpdateFinished {
-                success: false,
-                message: format!("Không xác định được đường dẫn app: {e}"),
-            });
+        Ok(path) => path,
+        Err(error) => {
+            fail(format!("Không xác định được đường dẫn app: {error}"));
             return;
         }
     };
-
     let new_path = exe_path.with_extension("exe.new");
     let old_path = exe_path.with_extension("exe.old");
 
-    let mut resp = match ureq::get(download_url).header("User-Agent", "douyin-dl").call() {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = sender.send(DownloadEvent::AppUpdateFinished {
-                success: false,
-                message: format!("Không tải được bản cập nhật: {e}"),
-            });
+    let mut response = match ureq::get(download_url)
+        .header("User-Agent", "douyin-dl")
+        .call()
+    {
+        Ok(response) => response,
+        Err(error) => {
+            fail(format!("Không tải được bản cập nhật: {error}"));
             return;
         }
     };
 
     let mut file = match std::fs::File::create(&new_path) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = sender.send(DownloadEvent::AppUpdateFinished {
-                success: false,
-                message: format!("Không tạo được file tạm: {e}"),
-            });
+        Ok(file) => file,
+        Err(error) => {
+            fail(format!("Không tạo được file tạm: {error}"));
             return;
         }
     };
 
-    let mut reader = resp.body_mut().as_reader();
-    if let Err(e) = std::io::copy(&mut reader, &mut file) {
-        let _ = sender.send(DownloadEvent::AppUpdateFinished {
-            success: false,
-            message: format!("Lỗi tải file cập nhật: {e}"),
-        });
-        return;
+    let mut hasher = Sha256::new();
+    let mut reader = response.body_mut().as_reader();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) => {
+                drop(file);
+                let _ = std::fs::remove_file(&new_path);
+                fail(format!("Lỗi tải file cập nhật: {error}"));
+                return;
+            }
+        };
+        total = total.saturating_add(read as u64);
+        if total > expected_size {
+            drop(file);
+            let _ = std::fs::remove_file(&new_path);
+            fail("File cập nhật lớn hơn kích thước công bố; đã hủy.".to_owned());
+            return;
+        }
+        hasher.update(&buffer[..read]);
+        if let Err(error) = file.write_all(&buffer[..read]) {
+            drop(file);
+            let _ = std::fs::remove_file(&new_path);
+            fail(format!("Lỗi ghi file cập nhật: {error}"));
+            return;
+        }
     }
     drop(file);
 
-    let _ = std::fs::remove_file(&old_path);
-    if let Err(e) = std::fs::rename(&exe_path, &old_path) {
-        let _ = sender.send(DownloadEvent::AppUpdateFinished {
-            success: false,
-            message: format!("Không thể thay thế file đang chạy: {e}"),
-        });
+    if total != expected_size {
+        let _ = std::fs::remove_file(&new_path);
+        fail("File cập nhật không đúng kích thước công bố; đã hủy.".to_owned());
+        return;
+    }
+    let actual_sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if actual_sha256 != expected_sha256 {
+        let _ = std::fs::remove_file(&new_path);
+        fail("SHA-256 của bản cập nhật không khớp; đã hủy.".to_owned());
         return;
     }
 
-    if let Err(e) = std::fs::rename(&new_path, &exe_path) {
+    let _ = std::fs::remove_file(&old_path);
+    if let Err(error) = std::fs::rename(&exe_path, &old_path) {
+        let _ = std::fs::remove_file(&new_path);
+        fail(format!("Không thể thay thế file đang chạy: {error}"));
+        return;
+    }
+    if let Err(error) = std::fs::rename(&new_path, &exe_path) {
         let _ = std::fs::rename(&old_path, &exe_path);
-        let _ = sender.send(DownloadEvent::AppUpdateFinished {
-            success: false,
-            message: format!("Lỗi hoàn tất cập nhật: {e}"),
-        });
+        fail(format!("Lỗi hoàn tất cập nhật: {error}"));
         return;
     }
 
@@ -2249,10 +2327,21 @@ fn fetch_latest_yt_dlp_tag() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
+    let core = value.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next().unwrap_or(core);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
 fn is_newer_version(local: &str, latest: &str) -> bool {
-    let l = local.trim().trim_start_matches('v');
-    let r = latest.trim().trim_start_matches('v');
-    !l.is_empty() && !r.is_empty() && r > l
+    match (parse_version(local), parse_version(latest)) {
+        (Some(local), Some(latest)) => latest > local,
+        _ => false,
+    }
 }
 
 fn local_yt_dlp_path() -> PathBuf {
