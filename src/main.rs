@@ -149,7 +149,7 @@ enum StatusTone {
 }
 
 struct DownloadConfig {
-    urls: Vec<String>,
+    jobs: Vec<(usize, String)>,
     output_dir: PathBuf,
     quality: QualityPreset,
     cookie_source: CookieSource,
@@ -446,8 +446,72 @@ impl DownloaderApp {
             None
         };
 
+        let jobs: Vec<(usize, String)> = urls
+            .iter()
+            .enumerate()
+            .map(|(i, url)| (i + 1, url.clone()))
+            .collect();
+
         let config = DownloadConfig {
-            urls,
+            jobs,
+            output_dir,
+            quality: self.quality,
+            cookie_source: self.cookie_source,
+            cookie_file: self.cookie_file.trim().to_owned(),
+            use_dedicated_profile: self.use_dedicated_profile,
+            profile_root: PathBuf::from(self.profile_root.trim()),
+            order_prefix,
+            order_start_index: self.rename_start_index,
+        };
+        let sender = self.sender.clone();
+        thread::spawn(move || download_batch(config, cancel_flag, sender));
+    }
+
+    fn retry_items(&mut self, indices: Vec<usize>) {
+        if self.downloading || indices.is_empty() {
+            return;
+        }
+        let output_dir = PathBuf::from(self.output_dir.trim());
+        if output_dir.as_os_str().is_empty() {
+            self.status = "Hãy chọn thư mục lưu video.".to_owned();
+            self.status_tone = StatusTone::Warning;
+            return;
+        }
+
+        let mut jobs = Vec::new();
+        for idx in indices {
+            if let Some(item) = self.queue.get_mut(idx.saturating_sub(1)) {
+                item.state = ItemState::Pending;
+                item.progress = 0.0;
+                jobs.push((idx, item.url.clone()));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+
+        let count = jobs.len();
+        self.downloading = true;
+        self.error_hint = None;
+        self.status = format!("Đang tải lại {count} video bị lỗi/gián đoạn...");
+        self.status_tone = StatusTone::Info;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel_flag));
+
+        let order_prefix = if self.number_by_order {
+            let clean = cdp::sanitize_filename(&self.rename_prefix);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(clean)
+            }
+        } else {
+            None
+        };
+
+        let config = DownloadConfig {
+            jobs,
             output_dir,
             quality: self.quality,
             cookie_source: self.cookie_source,
@@ -1160,6 +1224,7 @@ impl eframe::App for DownloaderApp {
                             );
                         });
                     } else {
+                        let mut single_retry: Option<usize> = None;
                         egui::ScrollArea::vertical()
                             .id_salt("queue_scroll")
                             .show(ui, |ui| {
@@ -1197,6 +1262,19 @@ impl eframe::App for DownloaderApp {
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
+                                                        if !self.downloading
+                                                            && matches!(
+                                                                item.state,
+                                                                ItemState::Failed
+                                                                    | ItemState::Cancelled
+                                                            )
+                                                            && ui
+                                                                .button("🔄")
+                                                                .on_hover_text("Tải lại video này")
+                                                                .clicked()
+                                                        {
+                                                            single_retry = Some(idx + 1);
+                                                        }
                                                         ui.label(
                                                             RichText::new(badge)
                                                                 .strong()
@@ -1217,6 +1295,9 @@ impl eframe::App for DownloaderApp {
                                         });
                                 }
                             });
+                        if let Some(idx) = single_retry {
+                            self.retry_items(vec![idx]);
+                        }
                     }
                 });
             });
@@ -1690,7 +1771,7 @@ fn download_batch(
     cancel_flag: Arc<AtomicBool>,
     sender: Sender<DownloadEvent>,
 ) {
-    let total = config.urls.len();
+    let total = config.jobs.len();
 
     if let Err(error) = std::fs::create_dir_all(&config.output_dir) {
         let _ = sender.send(DownloadEvent::Log(format!(
@@ -1796,7 +1877,7 @@ fn download_batch(
 
     thread::scope(|scope| {
         for _ in 0..worker_count {
-            let urls_ref = &config.urls;
+            let jobs_ref = &config.jobs;
             let config_ref = &config;
             let cancel_ref = &cancel_flag;
             let sender_ref = &sender;
@@ -1829,14 +1910,14 @@ fn download_batch(
                     }
 
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= urls_ref.len() {
+                    if idx >= jobs_ref.len() {
                         break;
                     }
 
-                    let url = &urls_ref[idx];
+                    let (job_index, ref url) = jobs_ref[idx];
                     let ok = download_single_url(
                         url,
-                        idx + 1,
+                        job_index,
                         total,
                         config_ref,
                         cdp_active,
