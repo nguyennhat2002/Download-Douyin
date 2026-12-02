@@ -148,10 +148,33 @@ enum StatusTone {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadMode {
+    MultiVideo,
+    FastSingle,
+}
+
+impl DownloadMode {
+    fn max_workers(self) -> usize {
+        match self {
+            Self::MultiVideo => 5,
+            Self::FastSingle => 1,
+        }
+    }
+
+    fn parallel_chunks(self) -> u64 {
+        match self {
+            Self::MultiVideo => 16,
+            Self::FastSingle => 32,
+        }
+    }
+}
+
 struct DownloadConfig {
     jobs: Vec<(usize, String)>,
     output_dir: PathBuf,
     quality: QualityPreset,
+    download_mode: DownloadMode,
     cookie_source: CookieSource,
     cookie_file: String,
     use_dedicated_profile: bool,
@@ -261,6 +284,7 @@ struct DownloaderApp {
     urls_text: String,
     output_dir: String,
     quality: QualityPreset,
+    download_mode: DownloadMode,
     cookie_source: CookieSource,
     cookie_file: String,
     use_dedicated_profile: bool,
@@ -317,6 +341,7 @@ impl DownloaderApp {
             urls_text,
             output_dir,
             quality: QualityPreset::BestMp4,
+            download_mode: DownloadMode::MultiVideo,
             cookie_source: default_cookie_source(),
             cookie_file: String::new(),
             use_dedicated_profile: true,
@@ -456,6 +481,7 @@ impl DownloaderApp {
             jobs,
             output_dir,
             quality: self.quality,
+            download_mode: self.download_mode,
             cookie_source: self.cookie_source,
             cookie_file: self.cookie_file.trim().to_owned(),
             use_dedicated_profile: self.use_dedicated_profile,
@@ -514,6 +540,7 @@ impl DownloaderApp {
             jobs,
             output_dir,
             quality: self.quality,
+            download_mode: self.download_mode,
             cookie_source: self.cookie_source,
             cookie_file: self.cookie_file.trim().to_owned(),
             use_dedicated_profile: self.use_dedicated_profile,
@@ -790,6 +817,46 @@ impl eframe::App for DownloaderApp {
                                 ui.selectable_value(&mut self.quality, preset, preset.short_label());
                             }
                         });
+
+                    ui.add_space(4.0);
+
+                    // Download mode
+                    ui.label(
+                        RichText::new("Chế độ tải")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                    ui.horizontal(|ui| {
+                        let half_w = ((ui.available_width() - 6.0) / 2.0).max(70.0);
+                        for (mode, label) in [
+                            (DownloadMode::FastSingle, "⚡ Tải nhanh"),
+                            (DownloadMode::MultiVideo, "📦 Tải đa luồng"),
+                        ] {
+                            let selected = self.download_mode == mode;
+                            let btn = if selected {
+                                egui::Button::new(
+                                    RichText::new(label).color(Color32::WHITE).strong(),
+                                )
+                                .fill(palette.accent)
+                                .min_size(egui::vec2(half_w, 28.0))
+                            } else {
+                                egui::Button::new(
+                                    RichText::new(label).color(palette.text_primary),
+                                )
+                                .fill(palette.pill_bg)
+                                .min_size(egui::vec2(half_w, 28.0))
+                            };
+                            if ui.add_enabled(!self.downloading, btn).clicked() {
+                                self.download_mode = mode;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new("Video ngắn: dùng Tải đa luồng · Video dài: dùng Tải nhanh")
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
 
                     ui.add_space(4.0);
 
@@ -1183,7 +1250,7 @@ impl eframe::App for DownloaderApp {
                 // 3. Middle Area: "Trạng thái và tiến độ" fills exact remaining space with 10px gap above Log
                 card_frame(&palette).show(ui, |ui| {
                     let avail = ui.available_size();
-                    ui.set_min_size(egui::vec2(avail.x, (avail.y - 10.0).max(80.0)));
+                    ui.set_min_height((avail.y - 40.0).max(80.0));
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1203,12 +1270,37 @@ impl eframe::App for DownloaderApp {
 
                     status_banner(&palette, self.status_tone).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(&self.status).size(13.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&self.status).size(13.0));
+                            let failed_indices: Vec<usize> = self
+                                .queue
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, item)| {
+                                    matches!(item.state, ItemState::Failed | ItemState::Cancelled)
+                                        .then_some(i + 1)
+                                })
+                                .collect();
+                            if !self.downloading && !failed_indices.is_empty() {
+                                let label = format!("🔄 Tải lại {} video lỗi", failed_indices.len());
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).color(Color32::WHITE).strong(),
+                                        )
+                                        .fill(Color32::from_rgb(200, 75, 45)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.retry_items(failed_indices);
+                                }
+                            }
+                        });
                         if self.downloading || self.overall_progress > 0.0 {
                             ui.add_space(4.0);
                             ui.add(
                                 ProgressBar::new(self.overall_progress)
-                                    .desired_width(f32::INFINITY)
+                                    .desired_width(ui.available_width().max(80.0))
                                     .show_percentage(),
                             );
                         }
@@ -1288,7 +1380,7 @@ impl eframe::App for DownloaderApp {
                                                 ui.add_space(4.0);
                                                 ui.add(
                                                     ProgressBar::new(item.progress)
-                                                        .desired_width(f32::INFINITY)
+                                                        .desired_width(ui.available_width().max(80.0))
                                                         .show_percentage(),
                                                 );
                                             }
@@ -1554,6 +1646,30 @@ fn is_douyin_url(input: &str) -> bool {
         || host.ends_with(".iesdouyin.com")
 }
 
+fn resolve_aria2c_program() -> Option<&'static PathBuf> {
+    static ARIA2C_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ARIA2C_PATH
+        .get_or_init(|| {
+            if let Ok(exe) = env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let local = dir.join(if cfg!(windows) { "aria2c.exe" } else { "aria2c" });
+                    if local.is_file() {
+                        return Some(local);
+                    }
+                }
+            }
+            if hidden_command("aria2c")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return Some(PathBuf::from("aria2c"));
+            }
+            None
+        })
+        .as_ref()
+}
+
 fn build_yt_dlp_args(
     url: &str,
     output_dir: &Path,
@@ -1573,6 +1689,12 @@ fn build_yt_dlp_args(
     let mut args = vec![
         "--newline".to_owned(),
         "--no-playlist".to_owned(),
+        "--socket-timeout".to_owned(),
+        "15".to_owned(),
+        "--retries".to_owned(),
+        "5".to_owned(),
+        "--concurrent-fragments".to_owned(),
+        "8".to_owned(),
         "--paths".to_owned(),
         output_dir.to_string_lossy().into_owned(),
         "--output".to_owned(),
@@ -1581,6 +1703,13 @@ fn build_yt_dlp_args(
 
     for arg in quality.yt_dlp_args() {
         args.push((*arg).to_owned());
+    }
+
+    if let Some(aria2c_path) = resolve_aria2c_program() {
+        args.push("--downloader".to_owned());
+        args.push(aria2c_path.to_string_lossy().into_owned());
+        args.push("--downloader-args".to_owned());
+        args.push("aria2c:-x 8 -s 8 -k 1M --connect-timeout=10 --timeout=15".to_owned());
     }
 
     if let Some(browser_spec) =
@@ -1870,10 +1999,10 @@ fn download_batch(
         }
     }
 
-    const MAX_WORKERS: usize = 5;
+    let max_workers = config.download_mode.max_workers();
     let failed_count = std::sync::atomic::AtomicUsize::new(0);
     let next_index = std::sync::atomic::AtomicUsize::new(0);
-    let worker_count = total.min(MAX_WORKERS);
+    let worker_count = total.min(max_workers);
 
     thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -1894,11 +2023,11 @@ fn download_batch(
                     }
 
                     if completed_in_slot > 0 {
-                        let wait_secs = random_cooldown_seconds(10, 20);
+                        const COOLDOWN_SECS: u64 = 3;
                         let _ = sender_ref.send(DownloadEvent::Log(format!(
-                            "Luồng nghỉ {wait_secs}s trước khi nhận video tiếp theo..."
+                            "Luồng nghỉ {COOLDOWN_SECS}s trước khi nhận video tiếp theo..."
                         )));
-                        for _ in 0..wait_secs * 10 {
+                        for _ in 0..COOLDOWN_SECS * 10 {
                             if cancel_ref.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -1959,6 +2088,38 @@ fn download_single_url(
 ) -> bool {
     let _ = sender.send(DownloadEvent::Started { index, total });
     let _ = sender.send(DownloadEvent::Log(format!("Đang tải #{index}: {url}")));
+
+    if cdp_active && !cancel_flag.load(Ordering::Relaxed) {
+        let _ = sender.send(DownloadEvent::Log(format!(
+            "#{index} đang trích xuất & tải bằng CDP ({} luồng)...",
+            config.download_mode.parallel_chunks()
+        )));
+        match fallback_download_via_cdp(url, config, index, cancel_flag, sender) {
+            Ok(()) => {
+                let _ = sender.send(DownloadEvent::Log(format!("Tải xong #{index}: {url}")));
+                let _ = sender.send(DownloadEvent::FinishedOne {
+                    index,
+                    total,
+                    success: true,
+                });
+                return true;
+            }
+            Err(err) => {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let _ = sender.send(DownloadEvent::Log(format!("#{index} đã hủy.")));
+                    let _ = sender.send(DownloadEvent::FinishedOne {
+                        index,
+                        total,
+                        success: false,
+                    });
+                    return false;
+                }
+                let _ = sender.send(DownloadEvent::Log(format!(
+                    "#{index} CDP lỗi ({err}), đang fallback sang yt-dlp..."
+                )));
+            }
+        }
+    }
 
     let (effective_cookie_source, effective_cookie_file, effective_dedicated) =
         if let Some(path) = temp_cookie_path {
@@ -2063,7 +2224,7 @@ fn download_single_url(
         return false;
     };
 
-    let mut success = match result {
+    let success = match result {
         Ok(status) if status.success() => true,
         Ok(status) => {
             let _ = sender.send(DownloadEvent::Log(format!(
@@ -2079,24 +2240,6 @@ fn download_single_url(
             false
         }
     };
-
-    if !success
-        && cdp_active
-        && cdp::is_douyin_403_or_cookie_error(&collected_lines)
-        && !cancel_flag.load(Ordering::Relaxed)
-    {
-        let _ = sender.send(DownloadEvent::Log(format!(
-            "#{index} yt-dlp bị Douyin chặn (403/cookies), đang chuyển sang CDP..."
-        )));
-        match fallback_download_via_cdp(url, config, index, cancel_flag, sender) {
-            Ok(()) => success = true,
-            Err(err) => {
-                let _ = sender.send(DownloadEvent::Log(format!(
-                    "#{index} Fallback CDP thất bại: {err}"
-                )));
-            }
-        }
-    }
 
     if success {
         let _ = sender.send(DownloadEvent::Log(format!("Tải xong #{index}: {url}")));
@@ -2151,6 +2294,7 @@ fn fallback_download_via_cdp(
         url,
         &page.user_agent,
         &temp_video,
+        config.download_mode.parallel_chunks(),
         cancel_flag,
         |pct| {
             let scaled = if page.audio_url.is_empty() {
@@ -2172,6 +2316,7 @@ fn fallback_download_via_cdp(
             url,
             &page.user_agent,
             &temp_audio,
+            config.download_mode.parallel_chunks(),
             cancel_flag,
             |pct| {
                 let _ = sender.send(DownloadEvent::ItemProgress {

@@ -38,6 +38,7 @@
                             Source='$(var.CargoTargetBinDir)\douyin-dl.exe'
                             KeyPath='yes'/>
                         <File Id='LicenseFile' DiskId='1' Source='wix\License.rtf'/>
+                        <File Id='aria2cExe' Name='aria2c.exe' DiskId='1' Source='wix\aria2c.exe'/>
                         <RemoveFolder Id='RemoveApplicationFolder' On='uninstall'/>
                         <Shortcut
                             Id='ApplicationStartMenuShortcut'

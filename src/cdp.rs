@@ -1,11 +1,11 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 use tungstenite::{Message, WebSocket, connect};
@@ -391,7 +391,199 @@ pub fn extract_douyin_page_via_cdp(
     result
 }
 
+fn http_agent_with_timeout() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_body(Some(Duration::from_secs(20)))
+        .build()
+        .into()
+}
+
 pub fn download_stream_to_file<F>(
+    stream_url: &str,
+    referer: &str,
+    user_agent: &str,
+    dest_path: &Path,
+    parallel_chunks: u64,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(f32),
+{
+    const PARALLEL_THRESHOLD: u64 = 2 * 1024 * 1024;
+    let chunks = parallel_chunks.max(1);
+
+    // Probe Range support with a 1-byte request
+    if chunks > 1 {
+        if let Some(total) = probe_range_total_bytes(stream_url, referer, user_agent)? {
+            if total >= PARALLEL_THRESHOLD {
+                if download_parallel_ranges(
+                    stream_url,
+                    referer,
+                    user_agent,
+                    dest_path,
+                    total,
+                    chunks,
+                    cancel_flag,
+                    &mut on_progress,
+                )
+                .is_ok()
+                {
+                    validate_media_file_header(dest_path)?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    download_single_stream(stream_url, referer, user_agent, dest_path, cancel_flag, on_progress)
+}
+
+fn probe_range_total_bytes(
+    stream_url: &str,
+    referer: &str,
+    user_agent: &str,
+) -> Result<Option<u64>, String> {
+    let mut req = ureq::get(stream_url)
+        .header("Referer", referer)
+        .header("Accept-Encoding", "identity")
+        .header("Range", "bytes=0-0");
+    if !user_agent.is_empty() {
+        req = req.header("User-Agent", user_agent);
+    }
+    let Ok(resp) = req.call() else {
+        return Ok(None);
+    };
+    if resp.status().as_u16() != 206 {
+        return Ok(None);
+    }
+    let total = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit('/').next())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    Ok(total)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_parallel_ranges<F>(
+    stream_url: &str,
+    referer: &str,
+    user_agent: &str,
+    dest_path: &Path,
+    total: u64,
+    chunks: u64,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(f32),
+{
+    let file = File::create(dest_path).map_err(|e| format!("Không tạo được file tạm: {e}"))?;
+    file.set_len(total)
+        .map_err(|e| format!("Không cấp phát được kích thước file: {e}"))?;
+    drop(file);
+
+    let chunk_size = total.div_ceil(chunks);
+    let received_total = AtomicU64::new(0);
+    let error_flag = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for i in 0..chunks {
+            let start = i * chunk_size;
+            if start >= total {
+                break;
+            }
+            let end = ((i + 1) * chunk_size - 1).min(total - 1);
+            let received_ref = &received_total;
+            let err_ref = &error_flag;
+
+            handles.push(scope.spawn(move || {
+                let mut pos = start;
+                for attempt in 0..3 {
+                    if cancel_flag.load(Ordering::Relaxed) || err_ref.load(Ordering::Relaxed) {
+                        return Err("Đã hủy".to_owned());
+                    }
+                    let mut req = http_agent_with_timeout()
+                        .get(stream_url)
+                        .header("Referer", referer)
+                        .header("Accept-Encoding", "identity")
+                        .header("Range", &format!("bytes={pos}-{end}"));
+                    if !user_agent.is_empty() {
+                        req = req.header("User-Agent", user_agent);
+                    }
+                    let Ok(mut resp) = req.call() else {
+                        if attempt < 2 {
+                            thread::sleep(Duration::from_millis(300));
+                            continue;
+                        }
+                        err_ref.store(true, Ordering::Relaxed);
+                        return Err("Lỗi kết nối chunk".to_owned());
+                    };
+                    if resp.status().as_u16() != 206 {
+                        err_ref.store(true, Ordering::Relaxed);
+                        return Err("Server không trả 206".to_owned());
+                    }
+
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .open(dest_path)
+                        .map_err(|e| format!("Lỗi mở file ghi chunk: {e}"))?;
+                    f.seek(SeekFrom::Start(pos))
+                        .map_err(|e| format!("Lỗi seek chunk: {e}"))?;
+
+                    let mut reader = resp.body_mut().as_reader();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        if cancel_flag.load(Ordering::Relaxed) || err_ref.load(Ordering::Relaxed) {
+                            return Err("Đã hủy".to_owned());
+                        }
+                        match reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                f.write_all(&buf[..n])
+                                    .map_err(|e| format!("Lỗi ghi chunk: {e}"))?;
+                                pos += n as u64;
+                                received_ref.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = f.flush();
+                    if pos > end {
+                        return Ok(());
+                    }
+                    if attempt < 2 {
+                        thread::sleep(Duration::from_millis(300));
+                    }
+                }
+                err_ref.store(true, Ordering::Relaxed);
+                Err("Chunk chưa tải đủ".to_owned())
+            }));
+        }
+
+        while handles.iter().any(|h| !h.is_finished()) {
+            let done = received_total.load(Ordering::Relaxed);
+            on_progress(((done as f64 / total as f64) * 100.0).min(100.0) as f32);
+            thread::sleep(Duration::from_millis(100));
+        }
+        on_progress(100.0);
+
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err("Lỗi thread tải chunk".to_owned()),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn download_single_stream<F>(
     stream_url: &str,
     referer: &str,
     user_agent: &str,
@@ -412,7 +604,8 @@ where
             return Err("Đã hủy bởi người dùng.".to_owned());
         }
 
-        let mut req = ureq::get(stream_url)
+        let mut req = http_agent_with_timeout()
+            .get(stream_url)
             .header("Referer", referer)
             .header("Accept-Encoding", "identity");
         if !user_agent.is_empty() {
