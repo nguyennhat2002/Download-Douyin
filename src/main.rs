@@ -156,6 +156,8 @@ struct DownloadConfig {
     cookie_file: String,
     use_dedicated_profile: bool,
     profile_root: PathBuf,
+    order_prefix: Option<String>,
+    order_start_index: usize,
 }
 
 enum DownloadEvent {
@@ -268,6 +270,7 @@ struct DownloaderApp {
     rename_window_open: bool,
     rename_prefix: String,
     rename_start_index: usize,
+    number_by_order: bool,
     rename_confirm: bool,
     rename_error: Option<String>,
     yt_dlp_local: Option<String>,
@@ -323,6 +326,7 @@ impl DownloaderApp {
             rename_window_open: false,
             rename_prefix: "Douyin".to_owned(),
             rename_start_index: 1,
+            number_by_order: true,
             rename_confirm: false,
             rename_error: None,
             yt_dlp_local: None,
@@ -431,6 +435,17 @@ impl DownloaderApp {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(Arc::clone(&cancel_flag));
 
+        let order_prefix = if self.number_by_order {
+            let clean = cdp::sanitize_filename(&self.rename_prefix);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(clean)
+            }
+        } else {
+            None
+        };
+
         let config = DownloadConfig {
             urls,
             output_dir,
@@ -439,6 +454,8 @@ impl DownloaderApp {
             cookie_file: self.cookie_file.trim().to_owned(),
             use_dedicated_profile: self.use_dedicated_profile,
             profile_root: PathBuf::from(self.profile_root.trim()),
+            order_prefix,
+            order_start_index: self.rename_start_index,
         };
         let sender = self.sender.clone();
         thread::spawn(move || download_batch(config, cancel_flag, sender));
@@ -1464,19 +1481,21 @@ fn build_yt_dlp_args(
     cookie_file: &str,
     use_dedicated_profile: bool,
     profile_root: &Path,
+    output_template: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let url = url.trim();
     if !is_douyin_url(url) {
         return Err("Link không phải Douyin hợp lệ.".to_owned());
     }
 
+    let template = output_template.unwrap_or("%(title).200B [%(id)s].%(ext)s");
     let mut args = vec![
         "--newline".to_owned(),
         "--no-playlist".to_owned(),
         "--paths".to_owned(),
         output_dir.to_string_lossy().into_owned(),
         "--output".to_owned(),
-        "%(title).200B [%(id)s].%(ext)s".to_owned(),
+        template.to_owned(),
     ];
 
     for arg in quality.yt_dlp_args() {
@@ -1875,6 +1894,11 @@ fn download_single_url(
             )
         };
 
+    let output_template = config.order_prefix.as_ref().map(|prefix| {
+        let seq = config.order_start_index + index - 1;
+        format!("{prefix}_{seq:02}.%(ext)s")
+    });
+
     let args = match build_yt_dlp_args(
         url,
         &config.output_dir,
@@ -1883,6 +1907,7 @@ fn download_single_url(
         &effective_cookie_file,
         effective_dedicated,
         &config.profile_root,
+        output_template.as_deref(),
     ) {
         Ok(args) => args,
         Err(error) => {
@@ -2011,7 +2036,12 @@ fn fallback_download_via_cdp(
     sender: &Sender<DownloadEvent>,
 ) -> Result<(), String> {
     let page = cdp::extract_douyin_page_via_cdp(url, cancel_flag)?;
-    let title = cdp::sanitize_filename(&page.title);
+    let title = if let Some(prefix) = &config.order_prefix {
+        let seq = config.order_start_index + item_index - 1;
+        format!("{prefix}_{seq:02}")
+    } else {
+        cdp::sanitize_filename(&page.title)
+    };
     let _ = sender.send(DownloadEvent::ItemTitle {
         index: item_index,
         title: title.clone(),
@@ -2816,8 +2846,11 @@ mod tests {
             "",
             false,
             Path::new("D:\\Tool\\douyin-profile"),
+            Some("Douyin_01.%(ext)s"),
         )
         .expect("valid douyin url");
+
+        assert!(args.contains(&"Douyin_01.%(ext)s".to_owned()));
 
         assert!(args.contains(&"-x".to_owned()));
         assert!(args.contains(&"--audio-format".to_owned()));
@@ -2845,6 +2878,7 @@ mod tests {
             "",
             false,
             Path::new("D:\\Tool\\douyin-profile"),
+            None,
         )
         .expect("valid douyin url");
 
@@ -2864,6 +2898,7 @@ mod tests {
             "",
             false,
             Path::new("D:\\Tool\\douyin-profile"),
+            None,
         )
         .expect_err("input bắt đầu bằng dấu gạch phải bị từ chối");
 
