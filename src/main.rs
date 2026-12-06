@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -342,6 +342,7 @@ struct DownloaderApp {
     overall_progress: f32,
     valid_url_count: usize,
     urls_dirty: bool,
+    download_started_at: Option<Instant>,
     sender: Sender<DownloadEvent>,
     receiver: Receiver<DownloadEvent>,
 }
@@ -378,6 +379,7 @@ impl DownloaderApp {
             profile_root,
             dark_mode: false,
             applied_dark_mode: None,
+            download_started_at: None,
             rename_window_open: false,
             rename_prefix: "Douyin".to_owned(),
             rename_start_index: 1,
@@ -490,6 +492,7 @@ impl DownloaderApp {
         self.current_item = 0;
         self.total_items = urls.len();
         self.overall_progress = 0.0;
+        self.download_started_at = Some(Instant::now());
         self.status = format!("Đang chuẩn bị tải {} video...", urls.len());
         self.status_tone = StatusTone::Info;
 
@@ -556,6 +559,7 @@ impl DownloaderApp {
         let count = jobs.len();
         self.downloading = true;
         self.error_hint = None;
+        self.download_started_at = Some(Instant::now());
         self.status = format!("Đang tải lại {count} video bị lỗi/gián đoạn...");
         self.status_tone = StatusTone::Info;
 
@@ -728,24 +732,30 @@ impl DownloaderApp {
                 }) => {
                     self.downloading = false;
                     self.cancel_flag = None;
+                    let elapsed_suffix = self
+                        .download_started_at
+                        .take()
+                        .map(|t| format!(" (trong {})", format_elapsed(t.elapsed())))
+                        .unwrap_or_default();
                     if cancelled {
                         for item in &mut self.queue {
                             if matches!(item.state, ItemState::Pending | ItemState::Downloading) {
                                 item.state = ItemState::Cancelled;
                             }
                         }
-                        self.status = "Đã hủy tải video.".to_owned();
+                        self.status = format!("Đã hủy tải video{elapsed_suffix}.");
                         self.status_tone = StatusTone::Warning;
                     } else {
                         self.current_item = total;
                         self.total_items = total;
                         if failed == 0 {
                             self.overall_progress = 1.0;
-                            self.status = format!("Hoàn tất! Đã tải xong {total} video.");
+                            self.status =
+                                format!("Hoàn tất! Đã tải xong {total} video{elapsed_suffix}.");
                             self.status_tone = StatusTone::Success;
                         } else if failed == total {
                             self.status = self.error_hint.clone().unwrap_or_else(|| {
-                                "Không tải được video nào. Mở Nhật ký chi tiết bên dưới để xem lỗi.".to_owned()
+                                format!("Không tải được video nào{elapsed_suffix}. Mở Log bên dưới để xem lỗi.")
                             });
                             self.status_tone = StatusTone::Error;
                         } else {
@@ -755,7 +765,7 @@ impl DownloaderApp {
                                 .map(|hint| format!(" {hint}"))
                                 .unwrap_or_default();
                             self.status = format!(
-                                "Hoàn tất: {}/{total} video thành công ({failed} lỗi).{suffix}",
+                                "Hoàn tất: {}/{total} video thành công ({failed} lỗi){elapsed_suffix}.{suffix}",
                                 total - failed
                             );
                             self.status_tone = StatusTone::Warning;
@@ -2085,7 +2095,8 @@ fn download_batch(
     let mut cdp_guard: Option<cdp::CdpBrowserGuard> = None;
     let mut cdp_cookie_file: Option<cdp::TempCookieFile> = None;
 
-    if config.use_dedicated_profile
+    if config.platform == PlatformMode::Douyin
+        && config.use_dedicated_profile
         && config.cookie_source.is_chromium()
         && let (Some(exe), Some(profile_dir)) = (
             find_browser_executable(config.cookie_source),
@@ -2656,6 +2667,17 @@ fn save_app_settings(settings: &AppSettings) {
     }
     if let Ok(json) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(path, json);
+    }
+}
+
+fn format_elapsed(d: Duration) -> String {
+    let total_secs = d.as_secs();
+    if total_secs < 60 {
+        format!("{:.1}s", d.as_secs_f32())
+    } else {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs:02}s")
     }
 }
 
