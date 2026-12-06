@@ -149,6 +149,28 @@ enum StatusTone {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformMode {
+    Douyin,
+    YouTube,
+}
+
+impl PlatformMode {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Douyin => "Douyin DL",
+            Self::YouTube => "YouTube DL",
+        }
+    }
+
+    fn toggle_label(self) -> &'static str {
+        match self {
+            Self::Douyin => "📺 YouTube",
+            Self::YouTube => "🎵 Douyin",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DownloadMode {
     MultiVideo,
     FastSingle,
@@ -173,6 +195,7 @@ impl DownloadMode {
 struct DownloadConfig {
     jobs: Vec<(usize, String)>,
     output_dir: PathBuf,
+    platform: PlatformMode,
     quality: QualityPreset,
     download_mode: DownloadMode,
     cookie_source: CookieSource,
@@ -283,6 +306,7 @@ impl ThemePalette {
 struct DownloaderApp {
     urls_text: String,
     output_dir: String,
+    platform: PlatformMode,
     quality: QualityPreset,
     download_mode: DownloadMode,
     cookie_source: CookieSource,
@@ -328,7 +352,12 @@ impl DownloaderApp {
 
         let (sender, receiver) = mpsc::channel();
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let output_dir = cwd.join("downloads").display().to_string();
+        let default_output_dir = cwd.join("downloads").display().to_string();
+        let saved_settings = load_app_settings();
+        let output_dir = saved_settings
+            .output_dir
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_output_dir);
         let profile_root = cwd.join("douyin-profile").display().to_string();
         let urls_text = env::args().skip(1).collect::<Vec<_>>().join("\n");
 
@@ -340,6 +369,7 @@ impl DownloaderApp {
         Self {
             urls_text,
             output_dir,
+            platform: PlatformMode::Douyin,
             quality: QualityPreset::BestMp4,
             download_mode: DownloadMode::MultiVideo,
             cookie_source: default_cookie_source(),
@@ -413,11 +443,17 @@ impl DownloaderApp {
     }
 
     fn start_download(&mut self) {
-        let urls = extract_douyin_urls(&self.urls_text);
+        let urls = extract_platform_urls(&self.urls_text, self.platform);
         if urls.is_empty() {
-            self.status =
-                "Chưa có link Douyin hợp lệ. Hãy dán link từ douyin.com hoặc iesdouyin.com."
-                    .to_owned();
+            self.status = match self.platform {
+                PlatformMode::Douyin => {
+                    "Chưa có link Douyin hợp lệ. Hãy dán link từ douyin.com hoặc iesdouyin.com."
+                }
+                PlatformMode::YouTube => {
+                    "Chưa có link YouTube hợp lệ. Hãy dán link từ youtube.com hoặc youtu.be."
+                }
+            }
+            .to_owned();
             self.status_tone = StatusTone::Warning;
             return;
         }
@@ -480,6 +516,7 @@ impl DownloaderApp {
         let config = DownloadConfig {
             jobs,
             output_dir,
+            platform: self.platform,
             quality: self.quality,
             download_mode: self.download_mode,
             cookie_source: self.cookie_source,
@@ -539,6 +576,7 @@ impl DownloaderApp {
         let config = DownloadConfig {
             jobs,
             output_dir,
+            platform: self.platform,
             quality: self.quality,
             download_mode: self.download_mode,
             cookie_source: self.cookie_source,
@@ -781,11 +819,24 @@ impl eframe::App for DownloaderApp {
 
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Douyin DL")
+                            RichText::new(self.platform.title())
                                 .size(19.0)
                                 .strong()
                                 .color(palette.text_primary),
                         );
+                        if ui
+                            .add_enabled(
+                                !self.downloading,
+                                egui::Button::new(self.platform.toggle_label()),
+                            )
+                            .on_hover_text("Chuyển chế độ Douyin / YouTube")
+                            .clicked()
+                        {
+                            self.platform = match self.platform {
+                                PlatformMode::Douyin => PlatformMode::YouTube,
+                                PlatformMode::YouTube => PlatformMode::Douyin,
+                            };
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mode_label = if self.dark_mode { "Sáng" } else { "Tối" };
                             if ui
@@ -867,10 +918,15 @@ impl eframe::App for DownloaderApp {
                             .strong()
                             .color(palette.text_muted),
                     );
-                    ui.add_sized(
+                    let output_edit = ui.add_sized(
                         [ui.available_width(), 28.0],
                         TextEdit::singleline(&mut self.output_dir),
                     );
+                    if output_edit.lost_focus() {
+                        save_app_settings(&AppSettings {
+                            output_dir: Some(self.output_dir.trim().to_owned()),
+                        });
+                    }
                     ui.horizontal(|ui| {
                         let button_width = (ui.available_width() - 8.0) / 2.0;
                         if ui
@@ -890,6 +946,9 @@ impl eframe::App for DownloaderApp {
                             };
                             if let Some(path) = dialog.pick_folder() {
                                 self.output_dir = path.display().to_string();
+                                save_app_settings(&AppSettings {
+                                    output_dir: Some(self.output_dir.clone()),
+                                });
                             }
                         }
                         if ui
@@ -1599,8 +1658,7 @@ fn main() -> eframe::Result {
     )
 }
 
-/// Extract unique Douyin URLs from raw lines or Douyin app share text.
-fn extract_douyin_urls(input: &str) -> Vec<String> {
+fn extract_platform_urls(input: &str, platform: PlatformMode) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut urls = Vec::new();
 
@@ -1614,12 +1672,41 @@ fn extract_douyin_urls(input: &str) -> Vec<String> {
                 ',' | '.' | ';' | ')' | ']' | '}' | '"' | '\'' | '>' | '!' | '，' | '。'
             )
         });
-        if is_douyin_url(candidate) && seen.insert(candidate.to_owned()) {
+        let valid = match platform {
+            PlatformMode::Douyin => is_douyin_url(candidate),
+            PlatformMode::YouTube => is_youtube_url(candidate),
+        };
+        if valid && seen.insert(candidate.to_owned()) {
             urls.push(candidate.to_owned());
         }
     }
 
     urls
+}
+
+/// Extract unique Douyin URLs from raw lines or Douyin app share text.
+fn extract_douyin_urls(input: &str) -> Vec<String> {
+    extract_platform_urls(input, PlatformMode::Douyin)
+}
+
+fn is_youtube_url(input: &str) -> bool {
+    let Some((scheme, rest)) = input.trim().split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be"
 }
 
 fn is_douyin_url(input: &str) -> bool {
@@ -1644,6 +1731,37 @@ fn is_douyin_url(input: &str) -> bool {
         || host.ends_with(".douyin.com")
         || host == "iesdouyin.com"
         || host.ends_with(".iesdouyin.com")
+}
+
+fn resolve_js_runtime_arg() -> Option<&'static str> {
+    static JS_RUNTIME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    JS_RUNTIME
+        .get_or_init(|| {
+            if let Ok(exe) = env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let local_deno = dir.join(if cfg!(windows) { "deno.exe" } else { "deno" });
+                    if local_deno.is_file() {
+                        return Some(format!("deno:{}", local_deno.display()));
+                    }
+                }
+            }
+            if hidden_command("deno")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return Some("deno".to_owned());
+            }
+            if hidden_command("node")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return Some("node".to_owned());
+            }
+            None
+        })
+        .as_deref()
 }
 
 fn resolve_aria2c_program() -> Option<&'static PathBuf> {
@@ -1681,8 +1799,8 @@ fn build_yt_dlp_args(
     output_template: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let url = url.trim();
-    if !is_douyin_url(url) {
-        return Err("Link không phải Douyin hợp lệ.".to_owned());
+    if !is_douyin_url(url) && !is_youtube_url(url) {
+        return Err("Link không phải Douyin hoặc YouTube hợp lệ.".to_owned());
     }
 
     let template = output_template.unwrap_or("%(title).200B [%(id)s].%(ext)s");
@@ -1703,6 +1821,11 @@ fn build_yt_dlp_args(
 
     for arg in quality.yt_dlp_args() {
         args.push((*arg).to_owned());
+    }
+
+    if let Some(js_rt) = resolve_js_runtime_arg() {
+        args.push("--js-runtimes".to_owned());
+        args.push(js_rt.to_owned());
     }
 
     if let Some(aria2c_path) = resolve_aria2c_program() {
@@ -2499,6 +2622,41 @@ fn batch_rename_media_files(dir: &Path, prefix: &str, start_index: usize) -> Res
     }
 
     Ok(renamed)
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AppSettings {
+    output_dir: Option<String>,
+}
+
+fn app_settings_path() -> PathBuf {
+    if let Some(appdata) = env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("douyin-dl").join("settings.json");
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("settings.json");
+        }
+    }
+    PathBuf::from("settings.json")
+}
+
+fn load_app_settings() -> AppSettings {
+    let path = app_settings_path();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return AppSettings::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_app_settings(settings: &AppSettings) {
+    let path = app_settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 fn cleanup_old_exe() {
