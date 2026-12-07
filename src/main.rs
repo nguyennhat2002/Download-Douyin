@@ -1683,7 +1683,7 @@ fn extract_platform_urls(input: &str, platform: PlatformMode) -> Vec<String> {
             )
         });
         let valid = match platform {
-            PlatformMode::Douyin => is_douyin_url(candidate),
+            PlatformMode::Douyin => is_douyin_url(candidate) || is_tiktok_url(candidate),
             PlatformMode::YouTube => is_youtube_url(candidate),
         };
         if valid && seen.insert(candidate.to_owned()) {
@@ -1717,6 +1717,26 @@ fn is_youtube_url(input: &str) -> bool {
         .to_ascii_lowercase();
 
     host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be"
+}
+
+fn is_tiktok_url(input: &str) -> bool {
+    let Some((scheme, rest)) = input.trim().split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    host == "tiktok.com" || host.ends_with(".tiktok.com")
 }
 
 fn is_douyin_url(input: &str) -> bool {
@@ -1809,8 +1829,8 @@ fn build_yt_dlp_args(
     output_template: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let url = url.trim();
-    if !is_douyin_url(url) && !is_youtube_url(url) {
-        return Err("Link không phải Douyin hoặc YouTube hợp lệ.".to_owned());
+    if !is_douyin_url(url) && !is_tiktok_url(url) && !is_youtube_url(url) {
+        return Err("Link không phải Douyin, TikTok hoặc YouTube hợp lệ.".to_owned());
     }
 
     let template = output_template.unwrap_or("%(title).200B [%(id)s].%(ext)s");
@@ -2223,7 +2243,7 @@ fn download_single_url(
     let _ = sender.send(DownloadEvent::Started { index, total });
     let _ = sender.send(DownloadEvent::Log(format!("Đang tải #{index}: {url}")));
 
-    if cdp_active && !cancel_flag.load(Ordering::Relaxed) {
+    if cdp_active && is_douyin_url(url) && !cancel_flag.load(Ordering::Relaxed) {
         let _ = sender.send(DownloadEvent::Log(format!(
             "#{index} đang trích xuất & tải bằng CDP ({} luồng)...",
             config.download_mode.parallel_chunks()
